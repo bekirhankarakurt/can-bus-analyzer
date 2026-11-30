@@ -5,6 +5,7 @@
 #include <chrono>
 #include <iosfwd>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -56,8 +57,9 @@ class LogSource final : public FrameSource {
 };
 
 /// Synthesizes traffic from a DBC: every message is emitted at its GenMsgCycleTime
-/// (100 ms if unset) with each signal sweeping its range on a sine wave. Fully
-/// deterministic for a given start time. Never ends.
+/// (100 ms if unset). A signal with a value table takes one of those raw values,
+/// chosen with the generator RNG; every other signal sweeps its range on a sine
+/// wave. Fully deterministic for a given start time. Never ends.
 class GeneratorSource final : public FrameSource {
  public:
   GeneratorSource(const Database& db, double start_time);
@@ -74,7 +76,8 @@ class GeneratorSource final : public FrameSource {
   [[nodiscard]] double due(const Slot& slot) const noexcept;
 
   std::vector<Slot> slots_;
-  double start_;
+  double start_ = 0.0;
+  std::mt19937 rng_;
 };
 
 /// Releases frames of `inner` in real time (scaled by `speed`), based on their timestamps.

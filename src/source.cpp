@@ -2,8 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <ostream>
+#include <random>
 #include <stdexcept>
 #include <thread>
 
@@ -13,6 +17,15 @@ namespace {
 constexpr unsigned kDefaultCycleMs = 100;
 constexpr double kTwoPi = 6.283185307179586;
 constexpr std::chrono::milliseconds kStopPollInterval{20};
+
+std::mt19937::result_type seed_for(double start) noexcept {
+  static_assert(sizeof(start) == sizeof(std::uint64_t), "start time is mixed as 64 bits");
+  std::uint64_t bits = 0x9E3779B97F4A7C15ULL;
+  std::uint64_t now = 0;
+  std::memcpy(&now, &start, sizeof now);
+  bits ^= now + (now >> 32);
+  return static_cast<std::mt19937::result_type>(bits);
+}
 
 }  // namespace
 
@@ -39,7 +52,8 @@ ReadStatus LogSource::next(CanFrame& out) {
   return ReadStatus::Frame;
 }
 
-GeneratorSource::GeneratorSource(const Database& db, double start_time) : start_(start_time) {
+GeneratorSource::GeneratorSource(const Database& db, double start_time)
+    : start_(start_time), rng_(seed_for(start_time)) {
   for (const Message& message : db.messages()) {
     Slot slot;
     slot.message = message;
@@ -73,6 +87,18 @@ ReadStatus GeneratorSource::next(CanFrame& out) {
   out.timestamp = when;
   for (std::size_t i = 0; i < message.signals.size(); ++i) {
     const Signal& signal = message.signals[i];
+    // Named values are a closed set. A sweep would emit raw numbers the table
+    // never describes, so pick one of the listed raw values instead.
+    if (!signal.value_names.empty()) {
+      std::uniform_int_distribution<std::size_t> pick(std::size_t{0},
+                                                     signal.value_names.size() - 1);
+      const auto index = static_cast<std::ptrdiff_t>(pick(rng_));
+      const auto chosen = std::next(signal.value_names.begin(), index);
+      const double physical =
+          static_cast<double>(chosen->first) * signal.factor + signal.offset;
+      (void)encode_signal(signal, physical, out.data.data(), out.len);
+      continue;
+    }
     const auto [low, high] = physical_range(signal);
     const auto k = static_cast<double>(slot_index + i);
     const double wave = std::sin(kTwoPi * (when - start_) / (4.0 + k) + 0.7 * k);

@@ -17,7 +17,7 @@ Linux SocketCAN analyzer and simulator in C++17: capture, DBC decoding, bus-load
 ## Why / what
 
 - **One tool for the daily bus workflow**: watch, decode, filter, record, replay and load-check a CAN or CAN FD bus from a single binary (`canscan`).
-- **DBC-aware**: `BO_`/`SG_` with Intel and Motorola byte order, signed/unsigned, factor/offset, extended IDs and `GenMsgCycleTime`.
+- **DBC-aware**: `BO_`/`SG_` with Intel and Motorola byte order, signed/unsigned, factor/offset, extended IDs, value tables (`VAL_`) and `GenMsgCycleTime`.
 - **Hardware optional**: every command also runs on a candump log (`--replay`) or on traffic synthesized from a DBC (`--generate`), so CI and laptops without a CAN adapter are first-class.
 - **candump-compatible logs**: recordings open in `can-utils` and vice versa, including CAN FD (`123##1...`) and RTR (`123#R`).
 - **Small and strict**: no dependencies beyond the C++17 standard library and Linux headers, RAII throughout, zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion`, tested under ASan/UBSan.
@@ -27,9 +27,9 @@ Linux SocketCAN analyzer and simulator in C++17: capture, DBC decoding, bus-load
 Real output of `canscan monitor --replay tests/fixtures/sample.log --dbc tests/fixtures/sample.dbc --speed 0`:
 
 ```text
-(1700000000.000000) vcan0 100#7017826400000000  EngineData  EngineSpeed=1500 rpm  CoolantTemp=90 degC  ThrottlePos=40 %
+(1700000000.000000) vcan0 100#7017826400000000  EngineData  EngineSpeed=1500 rpm  CoolantTemp=90 degC  ThrottlePos=40 %  Gear=0 (Park)
 (1700000000.005000) vcan0 200#FF85303901000000  Chassis  SteeringAngle=-12.3 deg  WheelSpeed=123.45 km/h  BrakePressed=1
-(1700000000.010000) vcan0 100#E02E968000000000  EngineData  EngineSpeed=3000 rpm  CoolantTemp=110 degC  ThrottlePos=51.2 %
+(1700000000.010000) vcan0 100#E02E968000000000  EngineData  EngineSpeed=3000 rpm  CoolantTemp=110 degC  ThrottlePos=51.2 %  Gear=0 (Park)
 (1700000000.020000) vcan0 18FEF100#2D  CruiseControl  SetSpeed=45 km/h
 (1700000000.025000) vcan0 300##10100000000000000E8FF0000  FdPayload  Counter=1  Delta=-12 m
 (1700000000.030000) vcan0 7FF#R
@@ -45,6 +45,7 @@ ID        Name                 Count  Data
             EngineSpeed=3000 rpm
             CoolantTemp=110 degC
             ThrottlePos=51.2 %
+            Gear=0 (Park)
 200       Chassis                  1  FF 85 30 39 01 00 00 00
             SteeringAngle=-12.3 deg
             WheelSpeed=123.45 km/h
@@ -204,6 +205,7 @@ DBC subset:
 | Message | `BO_ <id> <name>: <dlc> <sender>` | Bit 31 of `<id>` marks an extended ID; DLC up to 64 (valid FD sizes) |
 | Signal | `SG_ <name> : <start>\|<len>@<order><sign> (<factor>,<offset>) [<min>\|<max>] "<unit>" <rx>` | `@1` Intel / `@0` Motorola, `+` unsigned / `-` signed, 1-64 bits |
 | Cycle time | `BA_ "GenMsgCycleTime" BO_ <id> <ms>;` | Generator period (100 ms if absent) |
+| Value table | `VAL_ <id> <signal> <raw> "<text>" ... ;` | Printed as `Gear=3 (Drive)`. The generator emits only those raw values. `VAL_TABLE_` is ignored |
 | Multiplexed signal | `SG_ x m0 : ...` | Skipped with a warning |
 
 Physical value = raw × factor + offset. For big-endian signals `<start>` is the position of the most significant bit.
@@ -265,7 +267,7 @@ A dependency-free harness (`tests/test_framework.hpp`) drives 7 CTest suites aga
 - [x] candump-compatible record and timed replay
 - [x] Traffic generator from DBC
 - [ ] Multiplexed signals
-- [ ] DBC value tables (`VAL_`) in decoded output
+- [x] DBC value tables (`VAL_`) in decoded output
 - [ ] Kernel hardware timestamps
 - [ ] Bus-load estimate with stuff bits and FD bit-rate switching
 

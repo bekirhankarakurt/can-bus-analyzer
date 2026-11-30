@@ -59,6 +59,7 @@ TEST(cli, monitor_decodes_signals_from_a_log) {
   CHECK_EQ(r.code, 0);
   CHECK_EQ(count_lines(r.out), std::size_t{6});
   CHECK(contains(r.out, "EngineData  EngineSpeed=1500 rpm  CoolantTemp=90 degC  ThrottlePos=40 %"));
+  CHECK(contains(r.out, "Gear=0 (Park)"));
   CHECK(contains(r.out, "SteeringAngle=-12.3 deg  WheelSpeed=123.45 km/h  BrakePressed=1"));
   CHECK(contains(r.out, "CruiseControl  SetSpeed=45 km/h"));
   CHECK(contains(r.out, "FdPayload  Counter=1  Delta=-12 m"));
@@ -81,6 +82,7 @@ TEST(cli, live_view_prints_table_with_signals) {
                         fixture("sample.dbc"), "--speed", "0"});
   CHECK_EQ(r.code, 0);
   CHECK(contains(r.out, "EngineSpeed=3000 rpm"));
+  CHECK(contains(r.out, "Gear=0 (Park)"));
   CHECK(contains(r.out, "frames/s"));
 }
 

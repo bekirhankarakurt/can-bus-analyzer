@@ -27,6 +27,7 @@ struct Signal {
   double minimum = 0.0;
   double maximum = 0.0;
   std::string unit;
+  std::map<std::int64_t, std::string> value_names;  ///< raw value -> VAL_ description
 };
 
 struct Message {
@@ -42,6 +43,8 @@ struct Message {
 struct DecodedSignal {
   const Signal* signal = nullptr;
   double value = 0.0;
+  /// Integer raw value before factor and offset. Unset when it does not fit in std::int64_t.
+  std::optional<std::int64_t> raw;
 };
 
 /// Physical value = raw * factor + offset. Returns nullopt if the signal does not
@@ -61,14 +64,20 @@ struct DecodedSignal {
 [[nodiscard]] std::vector<DecodedSignal> decode_message(const Message& message,
                                                         const CanFrame& frame);
 
-/// "EngineSpeed=1500 rpm"
+/// Description of `raw` in the signal value table, or nullptr when `raw` is not listed.
+/// The pointer addresses storage inside `signal` and stays valid while that text is unchanged.
+[[nodiscard]] const char* value_name(const Signal& signal, std::int64_t raw) noexcept;
+
+/// "EngineSpeed=1500 rpm", or "Gear=3 (Drive)" when `raw` has a value-table name.
 [[nodiscard]] std::string format_signal(const DecodedSignal& decoded);
 
 class Database {
  public:
-  /// Supports BO_, SG_ (both byte orders, signed/unsigned, factor/offset) and
-  /// BA_ "GenMsgCycleTime". Multiplexed signals are skipped and counted.
-  /// Throws std::runtime_error with a line number on malformed input.
+  /// Supports BO_, SG_ (both byte orders, signed/unsigned, factor/offset),
+  /// VAL_ value tables and BA_ "GenMsgCycleTime". Multiplexed signals are
+  /// skipped and counted. VAL_TABLE_ definitions are ignored, as are VAL_
+  /// entries whose message or signal is unknown. Throws std::runtime_error
+  /// with a line number on malformed input.
   [[nodiscard]] static Database parse(std::istream& in);
   [[nodiscard]] static Database load(const std::string& path);
 

@@ -10,6 +10,7 @@ BO_ 256 EngineData: 8 ECU
  SG_ EngineSpeed : 0|16@1+ (0.25,0) [0|16383.75] "rpm" Gateway
  SG_ CoolantTemp : 16|8@1+ (1,-40) [-40|215] "degC" Gateway
  SG_ ThrottlePos : 24|8@1+ (0.4,0) [0|100] "%" Gateway
+ SG_ Gear : 32|8@1+ (1,0) [0|7] "" Gateway
 
 BO_ 512 Chassis: 8 Gateway
  SG_ SteeringAngle : 7|16@0- (0.1,0) [-780|780] "deg" ECU
@@ -32,3 +33,7 @@ BA_ "GenMsgCycleTime" BO_ 256 10;
 BA_ "GenMsgCycleTime" BO_ 512 20;
 BA_ "GenMsgCycleTime" BO_ 2566844672 100;
 BA_ "GenMsgCycleTime" BO_ 768 50;
+
+VAL_TABLE_ GearNames 0 "P" 1 "R" 2 "N" 3 "D" 4 "S" ;
+
+VAL_ 256 Gear 0 "Park" 1 "Reverse" 2 "Neutral" 3 "Drive" 4 "Sport" ;

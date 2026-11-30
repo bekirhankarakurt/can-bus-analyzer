@@ -2,14 +2,20 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <istream>
+#include <map>
+#include <optional>
 #include <regex>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 #include "detail.hpp"
 
@@ -68,35 +74,231 @@ std::uint64_t to_unsigned(const std::string& text, std::uint64_t max, std::size_
   return value;
 }
 
+std::int64_t to_int64(std::string_view text, std::size_t line) {
+  const std::string token(text);
+  errno = 0;
+  char* end = nullptr;
+  const long long value = std::strtoll(token.c_str(), &end, 10);
+  if (end == token.c_str() || *end != '\0' || errno == ERANGE) {
+    fail(line, "invalid number '" + token + "'");
+  }
+  return static_cast<std::int64_t>(value);
+}
+
 bool starts_with(std::string_view text, std::string_view prefix) {
   return text.substr(0, prefix.size()) == prefix;
+}
+
+struct DecodedParts {
+  double physical = 0.0;
+  std::optional<std::int64_t> raw;
+};
+
+std::optional<DecodedParts> decode_parts(const Signal& signal, const std::uint8_t* data,
+                                        std::size_t len) {
+  std::array<std::size_t, 64> positions{};
+  if (!bit_positions(signal, len * 8, positions)) {
+    return std::nullopt;
+  }
+  std::uint64_t bits = 0;
+  for (unsigned i = 0; i < signal.length; ++i) {
+    const std::size_t p = positions[i];
+    if (((data[p / 8] >> (p % 8)) & 1) != 0) {
+      bits |= std::uint64_t{1} << i;
+    }
+  }
+  DecodedParts out;
+  if (signal.sign == Sign::Signed) {
+    if (signal.length > 0 && signal.length < 64 && ((bits >> (signal.length - 1)) & 1) != 0) {
+      bits |= ~std::uint64_t{0} << signal.length;
+    }
+    const auto signed_raw = static_cast<std::int64_t>(bits);
+    out.raw = signed_raw;
+    out.physical = static_cast<double>(signed_raw) * signal.factor + signal.offset;
+  } else {
+    out.physical = static_cast<double>(bits) * signal.factor + signal.offset;
+    if (bits <= static_cast<std::uint64_t>(INT64_MAX)) {
+      out.raw = static_cast<std::int64_t>(bits);
+    }
+  }
+  return out;
+}
+
+// A definition may run until ';' on a later physical line. Semicolons inside
+// quoted text, including \", do not end it.
+std::string read_until_semicolon(std::istream& in, std::string text, std::size_t& line_no,
+                                 std::size_t start_line, const char* kind) {
+  auto finished = [](std::string_view body) {
+    bool quoted = false;
+    bool escaped = false;
+    for (const char c : body) {
+      if (quoted) {
+        if (escaped) {
+          escaped = false;
+        } else if (c == '\\') {
+          escaped = true;
+        } else if (c == '"') {
+          quoted = false;
+        }
+      } else if (c == '"') {
+        quoted = true;
+      } else if (c == ';') {
+        return true;
+      }
+    }
+    return false;
+  };
+  while (!finished(text)) {
+    std::string more;
+    if (!std::getline(in, more)) {
+      fail(start_line, std::string("unterminated ") + kind + " definition");
+    }
+    ++line_no;
+    text.push_back('\n');
+    text += more;
+  }
+  return text;
+}
+
+struct ValueDef {
+  std::uint32_t id = 0;
+  bool extended = false;
+  std::string signal;
+  std::map<std::int64_t, std::string> values;
+};
+
+struct Scan {
+  std::string_view text;
+  std::size_t i = 0;
+  std::size_t line = 0;
+
+  [[noreturn]] void error(const std::string& what) const { fail(line, what); }
+
+  void skip() {
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])) != 0) {
+      ++i;
+    }
+  }
+
+  [[nodiscard]] bool consume(char expected) {
+    if (i < text.size() && text[i] == expected) {
+      ++i;
+      return true;
+    }
+    return false;
+  }
+};
+
+/// Returns nullopt for an environment-variable table (VAL_ <name> ...), which has
+/// no message id and does not describe a signal.
+std::optional<ValueDef> parse_val(std::string_view text, std::size_t line) {
+  Scan scan{text, 0, line};
+  if (text.size() < 4 || text.substr(0, 4) != "VAL_") {
+    scan.error("malformed VAL_ definition");
+  }
+  scan.i = 4;
+  scan.skip();
+  const std::size_t id_begin = scan.i;
+  while (scan.i < scan.text.size() &&
+         std::isdigit(static_cast<unsigned char>(scan.text[scan.i])) != 0) {
+    ++scan.i;
+  }
+  if (scan.i == id_begin) {
+    if (scan.i < scan.text.size() &&
+        (std::isalpha(static_cast<unsigned char>(scan.text[scan.i])) != 0 ||
+         scan.text[scan.i] == '_')) {
+      return std::nullopt;
+    }
+    scan.error("malformed VAL_ definition");
+  }
+  errno = 0;
+  const std::uint64_t dbc_id = to_unsigned(
+      std::string(scan.text.substr(id_begin, scan.i - id_begin)), 0xFFFFFFFFULL, line);
+  scan.skip();
+  const std::size_t name_begin = scan.i;
+  if (scan.i < scan.text.size()) {
+    const auto head = static_cast<unsigned char>(scan.text[scan.i]);
+    if (std::isalpha(head) != 0 || scan.text[scan.i] == '_') {
+      ++scan.i;
+      while (scan.i < scan.text.size()) {
+        const auto next = static_cast<unsigned char>(scan.text[scan.i]);
+        if (std::isalnum(next) == 0 && scan.text[scan.i] != '_') {
+          break;
+        }
+        ++scan.i;
+      }
+    }
+  }
+  if (scan.i == name_begin) {
+    scan.error("malformed VAL_ definition");
+  }
+  ValueDef def;
+  def.extended = (dbc_id & kExtendedFlag) != 0;
+  def.id = static_cast<std::uint32_t>(dbc_id & kMaxExtendedId);
+  def.signal = std::string(scan.text.substr(name_begin, scan.i - name_begin));
+  for (;;) {
+    scan.skip();
+    if (scan.i >= scan.text.size() || scan.text[scan.i] == ';') {
+      break;
+    }
+    const std::size_t num_begin = scan.i;
+    if (scan.text[scan.i] == '+' || scan.text[scan.i] == '-') {
+      ++scan.i;
+    }
+    const std::size_t digits = scan.i;
+    while (scan.i < scan.text.size() &&
+           std::isdigit(static_cast<unsigned char>(scan.text[scan.i])) != 0) {
+      ++scan.i;
+    }
+    if (scan.i == digits) {
+      scan.error("malformed VAL_ definition");
+    }
+    const std::int64_t raw =
+        to_int64(scan.text.substr(num_begin, scan.i - num_begin), line);
+    scan.skip();
+    if (!scan.consume('"')) {
+      scan.error("malformed VAL_ definition");
+    }
+    std::string description;
+    bool closed = false;
+    while (scan.i < scan.text.size()) {
+      const char c = scan.text[scan.i++];
+      if (c == '\\') {
+        if (scan.i >= scan.text.size()) {
+          scan.error("malformed VAL_ definition");
+        }
+        description.push_back(scan.text[scan.i++]);
+      } else if (c == '"') {
+        closed = true;
+        break;
+      } else {
+        description.push_back(c);
+      }
+    }
+    if (!closed) {
+      scan.error("malformed VAL_ definition");
+    }
+    def.values.insert_or_assign(raw, std::move(description));
+  }
+  if (!scan.consume(';')) {
+    scan.error("malformed VAL_ definition");
+  }
+  scan.skip();
+  if (scan.i != scan.text.size()) {
+    scan.error("malformed VAL_ definition");
+  }
+  return def;
 }
 
 }  // namespace
 
 std::optional<double> decode_signal(const Signal& signal, const std::uint8_t* data,
                                     std::size_t len) {
-  std::array<std::size_t, 64> positions{};
-  if (!bit_positions(signal, len * 8, positions)) {
+  const auto parts = decode_parts(signal, data, len);
+  if (!parts) {
     return std::nullopt;
   }
-  std::uint64_t raw = 0;
-  for (unsigned i = 0; i < signal.length; ++i) {
-    const std::size_t p = positions[i];
-    if (((data[p / 8] >> (p % 8)) & 1) != 0) {
-      raw |= std::uint64_t{1} << i;
-    }
-  }
-  double value = 0.0;
-  if (signal.sign == Sign::Signed) {
-    if (signal.length > 0 && signal.length < 64 && ((raw >> (signal.length - 1)) & 1) != 0) {
-      raw |= ~std::uint64_t{0} << signal.length;
-    }
-    value = static_cast<double>(static_cast<std::int64_t>(raw));
-  } else {
-    value = static_cast<double>(raw);
-  }
-  return value * signal.factor + signal.offset;
+  return parts->physical;
 }
 
 bool encode_signal(const Signal& signal, double physical, std::uint8_t* data, std::size_t len) {
@@ -159,17 +361,29 @@ std::pair<double, double> physical_range(const Signal& signal) {
 std::vector<DecodedSignal> decode_message(const Message& message, const CanFrame& frame) {
   std::vector<DecodedSignal> out;
   for (const Signal& signal : message.signals) {
-    if (const auto value = decode_signal(signal, frame.data.data(), frame.len)) {
-      out.push_back({&signal, *value});
+    if (const auto parts = decode_parts(signal, frame.data.data(), frame.len)) {
+      out.push_back(DecodedSignal{&signal, parts->physical, parts->raw});
     }
   }
   return out;
+}
+
+const char* value_name(const Signal& signal, std::int64_t raw) noexcept {
+  const auto it = signal.value_names.find(raw);
+  return it == signal.value_names.end() ? nullptr : it->second.c_str();
 }
 
 std::string format_signal(const DecodedSignal& decoded) {
   char number[32];
   std::snprintf(number, sizeof number, "%.6g", decoded.value);
   std::string text = decoded.signal->name + "=" + number;
+  if (decoded.raw.has_value()) {
+    if (const char* name = value_name(*decoded.signal, *decoded.raw)) {
+      text += " (";
+      text += name;
+      text += ")";
+    }
+  }
   if (!decoded.signal->unit.empty()) {
     text += " " + decoded.signal->unit;
   }
@@ -256,6 +470,31 @@ Database Database::parse(std::istream& in) {
                           "' (" + std::to_string(message.dlc) + " bytes)");
       }
       message.signals.push_back(std::move(signal));
+    } else if (starts_with(line, "VAL_TABLE_") || starts_with(line, "VAL_")) {
+      // VAL_TABLE_ is not applied; referenced tables are out of scope. The
+      // definition can span lines, so it is consumed through its semicolon.
+      const std::size_t start_line = line_no;
+      const bool table = starts_with(line, "VAL_TABLE_");
+      const std::string statement = read_until_semicolon(
+          in, line, line_no, start_line, table ? "VAL_TABLE_" : "VAL_");
+      if (!table) {
+        std::optional<ValueDef> parsed = parse_val(statement, start_line);
+        if (!parsed) {
+          continue;
+        }
+        ValueDef& def = *parsed;
+        const auto it = db.index_.find(key(def.id, def.extended));
+        if (it == db.index_.end()) {
+          continue;
+        }
+        auto& signals = db.messages_[it->second].signals;
+        const auto signal = std::find_if(signals.begin(), signals.end(), [&](const Signal& item) {
+          return item.name == def.signal;
+        });
+        if (signal != signals.end()) {
+          signal->value_names = std::move(def.values);
+        }
+      }
     } else if (starts_with(line, "BA_ \"GenMsgCycleTime\"")) {
       if (std::regex_search(line, m, cycle_re)) {
         const std::uint64_t dbc_id = to_unsigned(m[1], 0xFFFFFFFFULL, line_no);

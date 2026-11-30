@@ -80,6 +80,7 @@ TEST(live, renders_latest_values_with_decoded_signals) {
   const std::string text = view.render(StatsSnapshot{});
   CHECK(text.find("EngineData") != std::string::npos);
   CHECK(text.find("EngineSpeed=3000 rpm") != std::string::npos);  // latest, not first, frame
+  CHECK(text.find("Gear=0 (Park)") != std::string::npos);
   CHECK(text.find("EngineSpeed=1500 rpm") == std::string::npos);
   CHECK(text.find("SteeringAngle=-12.3 deg") != std::string::npos);
   CHECK(text.find("7FF") != std::string::npos);

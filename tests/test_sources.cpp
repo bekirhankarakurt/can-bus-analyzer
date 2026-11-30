@@ -96,6 +96,59 @@ TEST(sources, generator_emits_fd_frames_for_long_messages_and_is_deterministic) 
   CHECK(saw_fd);
 }
 
+TEST(sources, generator_draws_named_values_only) {
+  std::istringstream in(
+      "BO_ 10 Only: 2 N\n"
+      " SG_ State : 0|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Free : 8|8@1+ (1,0) [0|255] \"\" N\n"
+      "VAL_ 10 State 1 \"A\" 4 \"B\" 9 \"C\" ;\n");
+  const Database db = Database::parse(in);
+  GeneratorSource left(db, 42.0);
+  GeneratorSource right(db, 42.0);
+  bool saw1 = false;
+  bool saw4 = false;
+  bool saw9 = false;
+  bool free_outside = false;
+  for (int i = 0; i < 100; ++i) {
+    CanFrame a;
+    CanFrame b;
+    CHECK(left.next(a) == ReadStatus::Frame);
+    CHECK(right.next(b) == ReadStatus::Frame);
+    CHECK(same_content(a, b));
+    const auto decoded = decode_message(*db.find(10, false), a);
+    CHECK_EQ(decoded.size(), std::size_t{2});
+    if (decoded.size() != 2) {
+      return;
+    }
+    const DecodedSignal* state = nullptr;
+    const DecodedSignal* sweep = nullptr;
+    for (const DecodedSignal& d : decoded) {
+      if (d.signal->name == "State") {
+        state = &d;
+      } else if (d.signal->name == "Free") {
+        sweep = &d;
+      }
+    }
+    CHECK(state != nullptr && state->raw.has_value());
+    CHECK(sweep != nullptr && sweep->raw.has_value());
+    if (state == nullptr || !state->raw.has_value() || sweep == nullptr || !sweep->raw.has_value()) {
+      return;
+    }
+    const std::int64_t raw = *state->raw;
+    CHECK(raw == 1 || raw == 4 || raw == 9);
+    saw1 = saw1 || raw == 1;
+    saw4 = saw4 || raw == 4;
+    saw9 = saw9 || raw == 9;
+    if (*sweep->raw != 1 && *sweep->raw != 4 && *sweep->raw != 9) {
+      free_outside = true;
+    }
+  }
+  CHECK(saw1);
+  CHECK(saw4);
+  CHECK(saw9);
+  CHECK(free_outside);
+}
+
 TEST(sources, generator_rejects_empty_database) {
   std::istringstream empty("VERSION \"\"\n");
   CHECK_THROWS(GeneratorSource(Database::parse(empty), 0.0));

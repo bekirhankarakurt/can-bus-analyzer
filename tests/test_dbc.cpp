@@ -32,8 +32,17 @@ TEST(dbc, parses_messages_signals_and_cycle_times) {
     return;
   }
   CHECK_EQ(engine->name, std::string("EngineData"));
-  CHECK_EQ(engine->signals.size(), std::size_t{3});
+  CHECK_EQ(engine->signals.size(), std::size_t{4});
   CHECK(engine->cycle_ms.has_value() && *engine->cycle_ms == 10u);
+  const Signal& gear = signal_of(*engine, "Gear");
+  CHECK_EQ(gear.value_names.size(), std::size_t{5});
+  CHECK_EQ(gear.value_names.at(3), std::string("Drive"));
+  CHECK_EQ(gear.value_names.at(0), std::string("Park"));
+  const char* park = value_name(gear, 0);
+  CHECK(park != nullptr);
+  if (park != nullptr) {
+    CHECK_EQ(std::string(park), std::string("Park"));
+  }
   const Signal& temp = signal_of(*engine, "CoolantTemp");
   CHECK_NEAR(temp.offset, -40.0, 0.0);
   CHECK_EQ(temp.unit, std::string("degC"));
@@ -59,11 +68,13 @@ TEST(dbc, decodes_little_endian_with_scale_and_offset) {
   const Database db = fixture();
   const auto frame = parse_line("(1.0) vcan0 100#7017826400000000")->frame;
   const auto decoded = decode_message(*db.find(256, false), frame);
-  CHECK_EQ(decoded.size(), std::size_t{3});
+  CHECK_EQ(decoded.size(), std::size_t{4});
   CHECK_NEAR(decoded[0].value, 1500.0, 1e-9);
   CHECK_NEAR(decoded[1].value, 90.0, 1e-9);
   CHECK_NEAR(decoded[2].value, 40.0, 1e-9);
   CHECK_EQ(format_signal(decoded[0]), std::string("EngineSpeed=1500 rpm"));
+  CHECK(decoded[3].raw.has_value() && *decoded[3].raw == std::int64_t{0});
+  CHECK_EQ(format_signal(decoded[3]), std::string("Gear=0 (Park)"));
 }
 
 TEST(dbc, decodes_big_endian_signed_and_unsigned) {
@@ -142,4 +153,113 @@ TEST(dbc, rejects_malformed_input_with_line_numbers) {
   } catch (const std::runtime_error& e) {
     CHECK(std::string(e.what()).find("line 2") != std::string::npos);
   }
+}
+
+TEST(dbc, parses_single_and_multiline_value_tables) {
+  std::istringstream in(R"dbc(
+BO_ 10 GearBox: 8 ECU
+ SG_ Gear : 0|8@1+ (1,0) [0|7] "" ECU
+ SG_ Mode : 8|8@1- (1,0) [-128|127] "" ECU
+VAL_ 10 Gear 0 "Park" 3 "Drive mode" 5 "a;b" ;
+VAL_ 10 Mode
+ -1 "semi;colon"
+ 2 "say \"hi\"" ;
+VAL_ 99 Gear 1 "Missing message" ;
+VAL_ 10 Unknown 1 "Missing signal" ;
+VAL_TABLE_ Other 0 "Nope" 1 "Still no" ;
+VAL_TABLE_ Wrapped
+BO_ 11 Ghost: 8 ECU
+ SG_ G : 0|8@1+ (1,0) [0|1] "" ECU
+;
+BO_ 2147483658 Ext: 8 ECU
+ SG_ Flag : 0|8@1+ (1,0) [0|1] "" ECU
+VAL_ 2147483658 Flag 1 "Yes" ;
+)dbc");
+  const Database db = Database::parse(in);
+  CHECK_EQ(db.messages().size(), std::size_t{2});
+  CHECK(db.find(11, false) == nullptr);
+  const Message* box = db.find(10, false);
+  CHECK(box != nullptr);
+  if (box == nullptr) {
+    return;
+  }
+  CHECK_EQ(box->signals.size(), std::size_t{2});
+  const Signal& gear = signal_of(*box, "Gear");
+  CHECK_EQ(gear.value_names.size(), std::size_t{3});
+  CHECK_EQ(gear.value_names.at(0), std::string("Park"));
+  CHECK_EQ(gear.value_names.at(3), std::string("Drive mode"));
+  CHECK_EQ(gear.value_names.at(5), std::string("a;b"));
+  const Signal& mode = signal_of(*box, "Mode");
+  CHECK_EQ(mode.value_names.at(std::int64_t{-1}), std::string("semi;colon"));
+  CHECK_EQ(mode.value_names.at(2), std::string("say \"hi\""));
+  const Message* ext = db.find(10, true);
+  CHECK(ext != nullptr);
+  if (ext != nullptr) {
+    CHECK_EQ(signal_of(*ext, "Flag").value_names.at(1), std::string("Yes"));
+  }
+}
+
+TEST(dbc, malformed_val_reports_line_number) {
+  const auto parse = [](const std::string& text) {
+    std::istringstream in(text);
+    return Database::parse(in);
+  };
+  try {
+    (void)parse("BO_ 1 A: 8 N\n SG_ X : 0|8@1+ (1,0) [0|1] \"\" N\n VAL_ 1 X nope ;\n");
+    CHECK(false);
+  } catch (const std::runtime_error& e) {
+    CHECK(std::string(e.what()).find("line 3") != std::string::npos);
+  }
+  CHECK_THROWS(parse("VAL_ ;\n"));
+  CHECK_THROWS(parse("VAL_ 1 X 0 A ;\n"));
+  CHECK_THROWS(parse("VAL_ 1 X \"A\" ;\n"));
+  CHECK_THROWS(parse("VAL_ 1 X 0 \"unterminated\n"));
+  // Environment-variable tables have no message id: skipped, not rejected.
+  const Database env = parse(
+      "BO_ 1 A: 8 N\n SG_ X : 0|8@1+ (1,0) [0|1] \"\" N\nVAL_ EnvMode 0 \"Off\" 1 \"On\" ;\n");
+  CHECK(env.find(1, false)->signals.front().value_names.empty());
+}
+
+TEST(dbc, format_signal_appends_value_name) {
+  std::istringstream in(R"dbc(
+BO_ 1 A: 3 N
+ SG_ Gear : 0|8@1+ (1,0) [0|7] "" N
+ SG_ Mode : 8|8@1- (1,0) [-128|127] "" N
+ SG_ Temp : 16|8@1+ (1,0) [0|255] "degC" N
+VAL_ 1 Gear 3 "Drive" ;
+VAL_ 1 Mode -1 "Reverse" ;
+VAL_ 1 Temp 90 "Hot" ;
+)dbc");
+  const Database db = Database::parse(in);
+  const Message* message = db.find(1, false);
+  CHECK(message != nullptr);
+  if (message == nullptr) {
+    return;
+  }
+  CanFrame frame;
+  frame.len = 3;
+  frame.data[0] = 3;
+  frame.data[1] = 0xFF;
+  frame.data[2] = 90;
+  const auto decoded = decode_message(*message, frame);
+  CHECK_EQ(decoded.size(), std::size_t{3});
+  CHECK(decoded[0].raw.has_value() && *decoded[0].raw == std::int64_t{3});
+  CHECK_EQ(format_signal(decoded[0]), std::string("Gear=3 (Drive)"));
+  CHECK(decoded[1].raw.has_value() && *decoded[1].raw == std::int64_t{-1});
+  CHECK_EQ(format_signal(decoded[1]), std::string("Mode=-1 (Reverse)"));
+  CHECK_EQ(format_signal(decoded[2]), std::string("Temp=90 (Hot) degC"));
+  const auto physical = decode_signal(signal_of(*message, "Gear"), frame.data.data(), frame.len);
+  CHECK(physical.has_value());
+  if (physical) {
+    CHECK_NEAR(*physical, 3.0, 0.0);
+  }
+  frame.data[0] = 2;
+  const auto unnamed = decode_message(*message, frame);
+  CHECK_EQ(format_signal(unnamed[0]), std::string("Gear=2"));
+  const char* drive = value_name(signal_of(*message, "Gear"), 3);
+  CHECK(drive != nullptr);
+  if (drive != nullptr) {
+    CHECK_EQ(std::string(drive), std::string("Drive"));
+  }
+  CHECK(value_name(signal_of(*message, "Gear"), 2) == nullptr);
 }
