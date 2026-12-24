@@ -38,7 +38,7 @@ Real output of `canscan monitor --replay tests/fixtures/sample.log --dbc tests/f
 `--live` renders the latest value per ID as a refreshing table:
 
 ```text
-canscan  6 frames  200.0 frames/s  load 4.06 %
+canscan  6 frames  200.0 frames/s  load 4.45 %
 
 ID        Name                 Count  Data
 100       EngineData               2  E0 2E 96 80 00 00 00 00
@@ -62,7 +62,7 @@ ID        Name                 Count  Data
 
 ```text
 Frames    400 (3368 data bytes) in 2.100 s, 190.5 frames/s
-Bus load  4.44 % of 500000 bit/s (estimate, no stuff bits)
+Bus load  4.86 % of 500000 bit/s, CAN FD data phase at 500000 bit/s
 
 ID        Count  Period [ms]
 100         211       10.000
@@ -134,7 +134,8 @@ canscan <command> [options]
 | `--speed X` | log/generator input | Playback speed, default `1`; `0` = as fast as possible |
 | `--loop` | replay inputs | Repeat the log endlessly |
 | `--live` | monitor | Refreshing table instead of a stream |
-| `--bitrate BPS` | monitor, record, stats | Nominal bit rate for the load estimate, default `500000` |
+| `--bitrate BPS` | `stats`, `monitor --live` | Nominal bit rate for the bus load, default `500000` |
+| `--data-bitrate BPS` | `stats`, `monitor --live` | Data phase bit rate of CAN FD frames with BRS, for the bus load. Defaults to `--bitrate` and must not be lower |
 
 Exit codes: `0` success, `1` runtime error (missing file, no such interface), `2` usage error. `Ctrl-C` stops any running command cleanly.
 
@@ -151,10 +152,13 @@ Exit codes: `0` success, `1` runtime error (missing file, no such interface), `2
 ./build/canscan record --generate tests/fixtures/sample.dbc --speed 0 -t 5 -o drive.log
 ./build/canscan stats --replay drive.log --speed 0 --bitrate 250000
 
-# 4. Capture 30 s from a real bus, powertrain IDs 0x100-0x10F only
+# 4. Bus load of a CAN FD bus with a 2 Mbit/s data phase
+./build/canscan stats -i can0 -t 10 --bitrate 500000 --data-bitrate 2000000
+
+# 5. Capture 30 s from a real bus, powertrain IDs 0x100-0x10F only
 ./build/canscan record -i can0 -f 100:7F0 -t 30 -o capture.log
 
-# 5. Play a recording back at 2x onto vcan0, endlessly
+# 6. Play a recording back at 2x onto vcan0, endlessly
 ./build/canscan replay capture.log -i vcan0 --speed 2 --loop
 ```
 
@@ -183,7 +187,7 @@ Design trade-offs:
 - **Sources are polled, not threaded.** `next()` returns `Timeout` every 100 ms on an idle bus, so one loop can honour `Ctrl-C`, `--duration` and filters without locks.
 - **Simulation is a source, not a mock.** Replay and generator sit behind the same interface as the socket, so the code path under test is the code path that runs on hardware; only `socketcan.cpp` is untested against a real bus in CI.
 - **Pacing is a decorator.** Sources are pure and instant (fast tests); `PacedSource` adds real-time behaviour from frame timestamps.
-- **Bus load is an estimate.** Frame bits are counted without stuff bits and CAN FD at the nominal rate, so the figure is a lower bound.
+- **Bus load is computed from frame contents.** Each frame is costed bit by bit, including CRC, stuff bits and interframe space (ISO CAN FD, equal sample points in both phases). Error and overload frames are not visible to the tool, so they are not counted.
 - **Extended multiplexing is skipped** (with a warning) rather than decoded wrongly; simple multiplexing (one `M` signal per message) is decoded.
 - **Timestamps are userspace receive times** (`system_clock`), not kernel hardware timestamps.
 
@@ -228,7 +232,7 @@ A dependency-free harness (`tests/test_framework.hpp`) drives 7 CTest suites aga
 | `cannot find interface 'vcan0'` | Run `sudo scripts/setup_vcan.sh` (needs the `vcan` module and `iproute2`) |
 | `cannot open CAN socket: Address family not supported` | The kernel has no CAN support (some containers/VMs). Use `--replay` / `--generate` |
 | `send failed ... Invalid argument` on FD frames | Interface MTU is 16; set it to 72: `sudo ip link set vcan0 mtu 72` |
-| Bus load looks low compared with a scope | Estimate ignores stuff bits and FD bit-rate switching; see trade-offs |
+| Bus load differs from another tool | Check `--bitrate` and, for CAN FD with BRS, `--data-bitrate` (the data phase is costed at the nominal rate by default). Error frames are not counted and filtered frames are excluded |
 | `warning: N multiplexed signal(s) ... skipped` | The message uses extended multiplexing (`m<N>M` or `SG_MUL_VAL_`), which is not implemented; other signals still decode |
 | `generating without delay needs --count or --duration` | `generate --speed 0` would never stop; add `-n` or `-t` |
 | Piping `monitor` into `grep` shows output late | Output is flushed per frame; use `grep --line-buffered` |
@@ -271,7 +275,7 @@ A dependency-free harness (`tests/test_framework.hpp`) drives 7 CTest suites aga
 - [ ] Extended multiplexing (`m<N>M`, `SG_MUL_VAL_`)
 - [x] DBC value tables (`VAL_`) in decoded output
 - [ ] Kernel hardware timestamps
-- [ ] Bus-load estimate with stuff bits and FD bit-rate switching
+- [x] Bus load with stuff bits and FD bit-rate switching
 
 ## License
 
