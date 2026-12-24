@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "detail.hpp"
 
@@ -158,6 +159,49 @@ std::string read_until_semicolon(std::istream& in, std::string text, std::size_t
     text += more;
   }
   return text;
+}
+
+// Parse-time multiplexing details of one message, checked once the file is read
+// because an m<N> signal may precede its multiplexor.
+struct MultiplexInfo {
+  bool extended = false;
+  std::vector<std::size_t> signal_lines;  // parallel to Message::signals
+};
+
+std::int64_t max_raw(const Signal& signal) {
+  const unsigned bits = signal.sign == Sign::Signed ? signal.length - 1 : signal.length;
+  return bits >= 63 ? INT64_MAX : (std::int64_t{1} << bits) - 1;
+}
+
+// Validates the multiplexing of `message` and returns how many signals were
+// removed because extended multiplexing is not supported.
+std::size_t resolve_multiplexing(Message& message, const MultiplexInfo& info) {
+  const Signal* multiplexor = find_multiplexor(message);
+  for (std::size_t i = 0; i < message.signals.size(); ++i) {
+    const Signal& signal = message.signals[i];
+    if (!signal.multiplex_value) {
+      continue;
+    }
+    if (multiplexor == nullptr) {
+      fail(info.signal_lines[i], "multiplexed signal '" + signal.name + "' in message '" +
+                                     message.name + "' has no multiplexor");
+    }
+    // With extended multiplexing the value may refer to another multiplexor.
+    if (!info.extended && *signal.multiplex_value > max_raw(*multiplexor)) {
+      fail(info.signal_lines[i], "multiplexor '" + multiplexor->name + "' cannot hold value " +
+                                     std::to_string(*signal.multiplex_value) + " of signal '" +
+                                     signal.name + "'");
+    }
+  }
+  if (!info.extended) {
+    return 0;
+  }
+  const std::size_t before = message.signals.size();
+  message.signals.erase(
+      std::remove_if(message.signals.begin(), message.signals.end(),
+                     [](const Signal& signal) { return signal.multiplex_value.has_value(); }),
+      message.signals.end());
+  return before - message.signals.size();
 }
 
 struct ValueDef {
@@ -358,9 +402,25 @@ std::pair<double, double> physical_range(const Signal& signal) {
   return {std::min(a, b), std::max(a, b)};
 }
 
+const Signal* find_multiplexor(const Message& message) noexcept {
+  const auto it = std::find_if(message.signals.begin(), message.signals.end(),
+                               [](const Signal& signal) { return signal.is_multiplexor; });
+  return it == message.signals.end() ? nullptr : &*it;
+}
+
 std::vector<DecodedSignal> decode_message(const Message& message, const CanFrame& frame) {
+  // Stays empty, selecting no multiplexed signal, if the frame is too short for the multiplexor.
+  std::optional<std::int64_t> selected;
+  if (const Signal* multiplexor = find_multiplexor(message)) {
+    if (const auto parts = decode_parts(*multiplexor, frame.data.data(), frame.len)) {
+      selected = parts->raw;
+    }
+  }
   std::vector<DecodedSignal> out;
   for (const Signal& signal : message.signals) {
+    if (signal.multiplex_value && signal.multiplex_value != selected) {
+      continue;
+    }
     if (const auto parts = decode_parts(signal, frame.data.data(), frame.len)) {
       out.push_back(DecodedSignal{&signal, parts->physical, parts->raw});
     }
@@ -406,12 +466,15 @@ Database Database::load(const std::string& path) {
 Database Database::parse(std::istream& in) {
   static const std::regex message_re(R"(^BO_\s+(\d+)\s+(\w+)\s*:\s*(\d+)\s+(\w+))");
   static const std::regex signal_re(
-      R"re(^SG_\s+(\w+)\s*(m\d+M?|M)?\s*:\s*(\d+)\|(\d+)@([01])([+-])\s*)re"
+      R"re(^SG_\s+(\w+)\s*(?:m(\d+)(M)?|(M))?\s*:\s*(\d+)\|(\d+)@([01])([+-])\s*)re"
       R"re(\(\s*([^,\s]+)\s*,\s*([^)\s]+)\s*\)\s*\[\s*([^|\s]+)\s*\|\s*([^\]\s]+)\s*\]\s*)re"
       R"re("([^"]*)")re");
   static const std::regex cycle_re(R"(^BA_\s+"GenMsgCycleTime"\s+BO_\s+(\d+)\s+(\d+)\s*;)");
+  static const std::regex extended_multiplex_re(
+      R"(^SG_MUL_VAL_\s+(\d+)\s+\w+\s+\w+\s+\d+\s*-\s*\d+)");
 
   Database db;
+  std::vector<MultiplexInfo> multiplexing;  // parallel to db.messages_
   std::string raw;
   std::size_t line_no = 0;
   while (std::getline(in, raw)) {
@@ -438,6 +501,7 @@ Database Database::parse(std::istream& in) {
       }
       db.index_[key(message.id, message.extended)] = db.messages_.size();
       db.messages_.push_back(std::move(message));
+      multiplexing.emplace_back();
     } else if (starts_with(line, "SG_ ")) {
       if (db.messages_.empty()) {
         fail(line_no, "SG_ before any BO_");
@@ -445,21 +509,22 @@ Database Database::parse(std::istream& in) {
       if (!std::regex_search(line, m, signal_re)) {
         fail(line_no, "malformed SG_ definition");
       }
-      if (m[2].matched) {
-        ++db.skipped_multiplexed_;
-        continue;
-      }
       Signal signal;
       signal.name = m[1];
-      signal.start_bit = static_cast<unsigned>(to_unsigned(m[3], 511, line_no));
-      signal.length = static_cast<unsigned>(to_unsigned(m[4], 64, line_no));
-      signal.byte_order = m[5] == "1" ? ByteOrder::LittleEndian : ByteOrder::BigEndian;
-      signal.sign = m[6] == "-" ? Sign::Signed : Sign::Unsigned;
-      signal.factor = to_double(m[7], line_no);
-      signal.offset = to_double(m[8], line_no);
-      signal.minimum = to_double(m[9], line_no);
-      signal.maximum = to_double(m[10], line_no);
-      signal.unit = m[11];
+      if (m[2].matched) {
+        signal.multiplex_value = static_cast<std::int64_t>(
+            to_unsigned(m[2], static_cast<std::uint64_t>(INT64_MAX), line_no));
+      }
+      signal.is_multiplexor = m[4].matched;
+      signal.start_bit = static_cast<unsigned>(to_unsigned(m[5], 511, line_no));
+      signal.length = static_cast<unsigned>(to_unsigned(m[6], 64, line_no));
+      signal.byte_order = m[7] == "1" ? ByteOrder::LittleEndian : ByteOrder::BigEndian;
+      signal.sign = m[8] == "-" ? Sign::Signed : Sign::Unsigned;
+      signal.factor = to_double(m[9], line_no);
+      signal.offset = to_double(m[10], line_no);
+      signal.minimum = to_double(m[11], line_no);
+      signal.maximum = to_double(m[12], line_no);
+      signal.unit = m[13];
       if (signal.factor == 0.0) {
         fail(line_no, "signal '" + signal.name + "' has a zero factor");
       }
@@ -469,7 +534,24 @@ Database Database::parse(std::istream& in) {
         fail(line_no, "signal '" + signal.name + "' does not fit in message '" + message.name +
                           "' (" + std::to_string(message.dlc) + " bytes)");
       }
+      if (signal.is_multiplexor && find_multiplexor(message) != nullptr) {
+        fail(line_no, "signal '" + signal.name + "' is a second multiplexor in message '" +
+                          message.name + "'");
+      }
+      MultiplexInfo& info = multiplexing.back();
+      info.extended = info.extended || m[3].matched;
+      info.signal_lines.push_back(line_no);
       message.signals.push_back(std::move(signal));
+    } else if (starts_with(line, "SG_MUL_VAL_ ")) {
+      if (!std::regex_search(line, m, extended_multiplex_re)) {
+        fail(line_no, "malformed SG_MUL_VAL_ definition");
+      }
+      const std::uint64_t dbc_id = to_unsigned(m[1], 0xFFFFFFFFULL, line_no);
+      const auto it = db.index_.find(key(static_cast<std::uint32_t>(dbc_id & kMaxExtendedId),
+                                         (dbc_id & kExtendedFlag) != 0));
+      if (it != db.index_.end()) {
+        multiplexing[it->second].extended = true;
+      }
     } else if (starts_with(line, "VAL_TABLE_") || starts_with(line, "VAL_")) {
       // VAL_TABLE_ is not applied; referenced tables are out of scope. The
       // definition can span lines, so it is consumed through its semicolon.
@@ -507,6 +589,9 @@ Database Database::parse(std::istream& in) {
         }
       }
     }
+  }
+  for (std::size_t i = 0; i < db.messages_.size(); ++i) {
+    db.skipped_multiplexed_ += resolve_multiplexing(db.messages_[i], multiplexing[i]);
   }
   return db;
 }
