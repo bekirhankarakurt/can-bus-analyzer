@@ -17,7 +17,7 @@ Linux SocketCAN analyzer and simulator in C++17: capture, DBC decoding, bus-load
 ## Why / what
 
 - **One tool for the daily bus workflow**: watch, decode, filter, record, replay and load-check a CAN or CAN FD bus from a single binary (`canscan`).
-- **DBC-aware**: `BO_`/`SG_` with Intel and Motorola byte order, signed/unsigned, factor/offset, extended IDs, value tables (`VAL_`) and `GenMsgCycleTime`.
+- **DBC-aware**: `BO_`/`SG_` with Intel and Motorola byte order, signed/unsigned, factor/offset, extended IDs, multiplexed signals, value tables (`VAL_`) and `GenMsgCycleTime`.
 - **Hardware optional**: every command also runs on a candump log (`--replay`) or on traffic synthesized from a DBC (`--generate`), so CI and laptops without a CAN adapter are first-class.
 - **candump-compatible logs**: recordings open in `can-utils` and vice versa, including CAN FD (`123##1...`) and RTR (`123#R`).
 - **Small and strict**: no dependencies beyond the C++17 standard library and Linux headers, RAII throughout, zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion`, tested under ASan/UBSan.
@@ -184,7 +184,7 @@ Design trade-offs:
 - **Simulation is a source, not a mock.** Replay and generator sit behind the same interface as the socket, so the code path under test is the code path that runs on hardware; only `socketcan.cpp` is untested against a real bus in CI.
 - **Pacing is a decorator.** Sources are pure and instant (fast tests); `PacedSource` adds real-time behaviour from frame timestamps.
 - **Bus load is an estimate.** Frame bits are counted without stuff bits and CAN FD at the nominal rate, so the figure is a lower bound.
-- **Multiplexed DBC signals are skipped** (with a warning) rather than decoded wrongly.
+- **Extended multiplexing is skipped** (with a warning) rather than decoded wrongly; simple multiplexing (one `M` signal per message) is decoded.
 - **Timestamps are userspace receive times** (`system_clock`), not kernel hardware timestamps.
 
 ## Formats
@@ -206,7 +206,8 @@ DBC subset:
 | Signal | `SG_ <name> : <start>\|<len>@<order><sign> (<factor>,<offset>) [<min>\|<max>] "<unit>" <rx>` | `@1` Intel / `@0` Motorola, `+` unsigned / `-` signed, 1-64 bits |
 | Cycle time | `BA_ "GenMsgCycleTime" BO_ <id> <ms>;` | Generator period (100 ms if absent) |
 | Value table | `VAL_ <id> <signal> <raw> "<text>" ... ;` | Printed as `Gear=3 (Drive)`. The generator emits only those raw values. `VAL_TABLE_` is ignored |
-| Multiplexed signal | `SG_ x m0 : ...` | Skipped with a warning |
+| Multiplexing | `SG_ x M : ...`, `SG_ y m<N> : ...` | `m<N>` signals are decoded only in frames whose raw multiplexor value is N. The generator cycles through the defined values. A missing or second multiplexor, or an N it cannot hold, is an error |
+| Extended multiplexing | `SG_ z m<N>M : ...`, `SG_MUL_VAL_` | Not supported: all `m<N>` signals of that message are skipped with a warning |
 
 Physical value = raw × factor + offset. For big-endian signals `<start>` is the position of the most significant bit.
 
@@ -218,7 +219,7 @@ ctest --test-dir build --output-on-failure              # all suites
 cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DCANBUS_SANITIZE=ON && cmake --build build-asan -j && ctest --test-dir build-asan
 ```
 
-A dependency-free harness (`tests/test_framework.hpp`) drives 7 CTest suites against fixture files in `tests/fixtures/` (`sample.dbc`, `sample.log`): bit-exact signal decoding for both byte orders, encode/decode round trips, log round trip byte-for-byte, filters, load maths, generator determinism and cycle times, pacing and stop handling, and end-to-end CLI runs including error codes. CI runs GCC, Clang, a GCC ASan/UBSan job, cppcheck + clang-tidy, CodeQL and line coverage (published to the [documentation site](https://bekirhankarakurt.github.io/can-bus-analyzer/coverage/)) on every push.
+A dependency-free harness (`tests/test_framework.hpp`) drives 7 CTest suites against fixture files in `tests/fixtures/` (`sample.dbc`, `extended_mux.dbc`, `sample.log`): bit-exact signal decoding for both byte orders, encode/decode round trips, log round trip byte-for-byte, filters, load maths, generator determinism and cycle times, pacing and stop handling, and end-to-end CLI runs including error codes. CI runs GCC, Clang, a GCC ASan/UBSan job, cppcheck + clang-tidy, CodeQL and line coverage (published to the [documentation site](https://bekirhankarakurt.github.io/can-bus-analyzer/coverage/)) on every push.
 
 ## Troubleshooting / FAQ
 
@@ -228,7 +229,7 @@ A dependency-free harness (`tests/test_framework.hpp`) drives 7 CTest suites aga
 | `cannot open CAN socket: Address family not supported` | The kernel has no CAN support (some containers/VMs). Use `--replay` / `--generate` |
 | `send failed ... Invalid argument` on FD frames | Interface MTU is 16; set it to 72: `sudo ip link set vcan0 mtu 72` |
 | Bus load looks low compared with a scope | Estimate ignores stuff bits and FD bit-rate switching; see trade-offs |
-| `warning: N multiplexed signal(s) ... skipped` | Multiplexing is not implemented; other signals still decode |
+| `warning: N multiplexed signal(s) ... skipped` | The message uses extended multiplexing (`m<N>M` or `SG_MUL_VAL_`), which is not implemented; other signals still decode |
 | `generating without delay needs --count or --duration` | `generate --speed 0` would never stop; add `-n` or `-t` |
 | Piping `monitor` into `grep` shows output late | Output is flushed per frame; use `grep --line-buffered` |
 
@@ -248,7 +249,7 @@ A dependency-free harness (`tests/test_framework.hpp`) drives 7 CTest suites aga
 │   ├── socketcan.hpp           # SocketCAN socket (RAII)
 │   └── cli.hpp                 # run_cli entry point
 ├── src/                        # implementations + main.cpp
-├── tests/                      # harness, suites, fixtures/{sample.dbc,sample.log}
+├── tests/                      # harness, suites, fixtures/{sample.dbc,extended_mux.dbc,sample.log}
 ├── scripts/setup_vcan.sh       # create/remove a virtual CAN interface
 ├── docs/                       # demo.gif and the scripts that record it
 ├── Doxyfile                    # API documentation
@@ -266,7 +267,8 @@ A dependency-free harness (`tests/test_framework.hpp`) drives 7 CTest suites aga
 - [x] Live decoded signal view and bus-load statistics
 - [x] candump-compatible record and timed replay
 - [x] Traffic generator from DBC
-- [ ] Multiplexed signals
+- [x] Multiplexed signals
+- [ ] Extended multiplexing (`m<N>M`, `SG_MUL_VAL_`)
 - [x] DBC value tables (`VAL_`) in decoded output
 - [ ] Kernel hardware timestamps
 - [ ] Bus-load estimate with stuff bits and FD bit-rate switching
