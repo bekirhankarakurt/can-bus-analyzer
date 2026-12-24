@@ -149,6 +149,28 @@ TEST(sources, generator_draws_named_values_only) {
   CHECK(free_outside);
 }
 
+TEST(sources, generator_cycles_through_multiplexor_values) {
+  // Every signal is a single named value, so the expected bytes follow by hand:
+  // page 2 carries 0xAA in byte 1, page 5 carries 0xBB in byte 2, 0xCC is always sent.
+  std::istringstream in(
+      "BO_ 10 Paged: 4 N\n"
+      " SG_ Five m5 : 16|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Two m2 : 8|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Mux M : 0|8@1+ (2,1) [0|0] \"\" N\n"
+      " SG_ Always : 24|8@1+ (1,0) [0|255] \"\" N\n"
+      "VAL_ 10 Five 187 \"BB\" ;\n"
+      "VAL_ 10 Two 170 \"AA\" ;\n"
+      "VAL_ 10 Always 204 \"CC\" ;\n"
+      "VAL_ 10 Mux 2 \"Two\" 5 \"Five\" 9 \"Unused\" ;\n");
+  GeneratorSource gen(Database::parse(in), 0.0);
+  for (const char* expected : {"02AA00CC", "0500BBCC", "02AA00CC", "0500BBCC"}) {
+    CanFrame f;
+    CHECK(gen.next(f) == ReadStatus::Frame);
+    const std::string line = format_frame(f, "gen0");
+    CHECK_EQ(line.substr(line.find('#') + 1), std::string(expected));
+  }
+}
+
 TEST(sources, generator_rejects_empty_database) {
   std::istringstream empty("VERSION \"\"\n");
   CHECK_THROWS(GeneratorSource(Database::parse(empty), 0.0));
