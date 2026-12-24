@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - DBC value tables (`VAL_`): decoded signals show the name of a listed raw value, and the traffic generator emits only those values for signals that define a table.
+- Multiplexed DBC signals (`M` / `m<N>`): only signals selected by the multiplexor value in the frame are decoded, and the traffic generator cycles through the defined values.
+
+### Changed
+
+- A multiplexed signal without a multiplexor, a second multiplexor in a message, and a multiplexor value that does not fit are now DBC errors.
+- The skipped-signal warning now applies only to extended multiplexing (`m<N>M`, `SG_MUL_VAL_`).
 
 ## [1.0.0] - 2026-11-04
 
