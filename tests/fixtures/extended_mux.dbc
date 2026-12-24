@@ -1,0 +1,12 @@
+VERSION "1.0"
+
+BU_: ECU Gateway
+
+BO_ 1280 Nested: 8 ECU
+ SG_ Root M : 0|8@1+ (1,0) [0|255] "" Gateway
+ SG_ Branch m0M : 8|8@1+ (1,0) [0|255] "" Gateway
+ SG_ Leaf m1 : 16|8@1+ (1,0) [0|255] "" Gateway
+ SG_ Plain : 24|8@1+ (1,0) [0|255] "" Gateway
+
+SG_MUL_VAL_ 1280 Branch Root 0-0;
+SG_MUL_VAL_ 1280 Leaf Branch 1-1;

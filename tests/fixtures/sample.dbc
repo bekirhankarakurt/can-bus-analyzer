@@ -27,6 +27,7 @@ BO_ 768 FdPayload: 12 ECU
 BO_ 1024 Diagnostics: 8 ECU
  SG_ Page M : 0|8@1+ (1,0) [0|255] "" Gateway
  SG_ PageData m0 : 8|16@1+ (1,0) [0|65535] "" Gateway
+ SG_ PageTemp m1 : 8|8@1- (0.5,0) [-64|63.5] "degC" Gateway
 
 BA_DEF_ BO_ "GenMsgCycleTime" INT 0 65535;
 BA_ "GenMsgCycleTime" BO_ 256 10;

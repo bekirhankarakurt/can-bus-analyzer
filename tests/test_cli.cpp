@@ -163,7 +163,21 @@ TEST(cli, runtime_errors_return_one_with_message) {
   CHECK_EQ(run({"monitor", "--replay", fixture("sample.log"), "--dbc", "/nonexistent.dbc"}).code, 1);
 }
 
-TEST(cli, multiplexed_signals_produce_a_warning) {
-  const Result r = run({"stats", "--replay", fixture("sample.log"), "--dbc", fixture("sample.dbc"), "--speed", "0"});
+TEST(cli, extended_multiplexing_produces_a_warning) {
+  const Result r = run({"stats", "--replay", fixture("sample.log"), "--dbc", fixture("extended_mux.dbc"), "--speed", "0"});
+  CHECK_EQ(r.code, 0);
   CHECK(contains(r.err, "2 multiplexed signal(s)"));
+  CHECK(contains(r.err, "extended multiplexing"));
+}
+
+TEST(cli, monitor_decodes_the_selected_multiplexed_signal) {
+  const std::string path = temp_file("mux.log");
+  std::ofstream(path) << "(1.000000) vcan0 400#0034120000000000\n"
+                         "(1.100000) vcan0 400#01F6000000000000\n";
+  const Result r = run({"monitor", "--replay", path, "--dbc", fixture("sample.dbc"), "--speed", "0"});
+  std::filesystem::remove(path);
+  CHECK_EQ(r.code, 0);
+  CHECK(r.err.find("multiplex") == std::string::npos);
+  CHECK(contains(r.out, "Diagnostics  Page=0  PageData=4660\n"));
+  CHECK(contains(r.out, "Diagnostics  Page=1  PageTemp=-5 degC\n"));
 }

@@ -208,7 +208,7 @@ Database load_dbc(const std::string& path, std::ostream& err) {
   Database db = Database::load(path);
   if (db.skipped_multiplexed() != 0) {
     err << "warning: " << db.skipped_multiplexed() << " multiplexed signal(s) in '" << path
-        << "' are not supported and were skipped\n";
+        << "' use extended multiplexing, which is not supported, and were skipped\n";
   }
   return db;
 }

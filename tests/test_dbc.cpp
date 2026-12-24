@@ -58,10 +58,116 @@ TEST(dbc, extended_ids_are_distinct_from_standard) {
   CHECK(db.find(0x100, true) == nullptr);
 }
 
-TEST(dbc, skips_multiplexed_signals) {
+TEST(dbc, parses_multiplexor_and_multiplexed_markers) {
   const Database db = fixture();
-  CHECK_EQ(db.skipped_multiplexed(), std::size_t{2});
-  CHECK(db.find(1024, false)->signals.empty());
+  CHECK_EQ(db.skipped_multiplexed(), std::size_t{0});
+  const Message& diagnostics = *db.find(1024, false);
+  CHECK_EQ(diagnostics.signals.size(), std::size_t{3});
+  CHECK(find_multiplexor(diagnostics) == &signal_of(diagnostics, "Page"));
+  CHECK(!signal_of(diagnostics, "Page").multiplex_value.has_value());
+  CHECK(signal_of(diagnostics, "PageData").multiplex_value == std::int64_t{0});
+  CHECK(signal_of(diagnostics, "PageTemp").multiplex_value == std::int64_t{1});
+  CHECK(!signal_of(diagnostics, "PageTemp").is_multiplexor);
+  CHECK(find_multiplexor(*db.find(256, false)) == nullptr);
+}
+
+TEST(dbc, decodes_only_the_selected_multiplexed_signals) {
+  const Database db = fixture();
+  const Message& diagnostics = *db.find(1024, false);
+  const auto decode = [&](const std::string& data) {
+    return decode_message(diagnostics, parse_line("(1.0) vcan0 400#" + data)->frame);
+  };
+  // Page 0: bytes 34 12 are the little-endian word 0x1234 = 4660.
+  const auto page0 = decode("0034120000000000");
+  CHECK_EQ(page0.size(), std::size_t{2});
+  if (page0.size() == 2) {
+    CHECK_EQ(format_signal(page0[0]), std::string("Page=0"));
+    CHECK_EQ(format_signal(page0[1]), std::string("PageData=4660"));
+  }
+  // Page 1: byte F6 is -10 as int8, times 0.5.
+  const auto page1 = decode("01F6120000000000");
+  CHECK_EQ(page1.size(), std::size_t{2});
+  if (page1.size() == 2) {
+    CHECK_EQ(format_signal(page1[0]), std::string("Page=1"));
+    CHECK_EQ(format_signal(page1[1]), std::string("PageTemp=-5 degC"));
+  }
+  // Page 2 is not defined, so only the multiplexor itself is known.
+  const auto page2 = decode("0234120000000000");
+  CHECK_EQ(page2.size(), std::size_t{1});
+  // Page 0 selected, but the frame ends before PageData does.
+  CHECK_EQ(decode("0034").size(), std::size_t{1});
+}
+
+TEST(dbc, multiplexor_may_follow_its_signals_and_use_scaling) {
+  // Big-endian 4-bit multiplexor in the high nibble of byte 1. Selection uses the
+  // raw value 3, not the physical value 3 * 2 + 1 = 7.
+  std::istringstream in(
+      "BO_ 1 A: 2 N\n"
+      " SG_ Three m3 : 0|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Seven m7 : 0|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Always : 8|4@1+ (1,0) [0|15] \"\" N\n"
+      " SG_ Mux M : 15|4@0+ (2,1) [1|31] \"\" N\n");
+  const Database db = Database::parse(in);
+  const auto decoded = decode_message(*db.find(1, false), parse_line("(1.0) vcan0 001#2A35")->frame);
+  CHECK_EQ(decoded.size(), std::size_t{3});
+  if (decoded.size() == 3) {
+    CHECK_EQ(format_signal(decoded[0]), std::string("Three=42"));
+    CHECK_EQ(format_signal(decoded[1]), std::string("Always=5"));
+    CHECK_EQ(format_signal(decoded[2]), std::string("Mux=7"));
+  }
+  // One byte: the multiplexor is missing, so nothing can be selected.
+  CHECK(decode_message(*db.find(1, false), parse_line("(1.0) vcan0 001#2A")->frame).empty());
+}
+
+TEST(dbc, rejects_invalid_multiplexing) {
+  const auto error_of = [](const std::string& signals) {
+    std::istringstream in("BO_ 1 A: 8 N\n" + signals + "BO_ 2 B: 8 N\n");
+    try {
+      (void)Database::parse(in);
+    } catch (const std::runtime_error& e) {
+      return std::string(e.what());
+    }
+    return std::string();
+  };
+  const std::string tail = " : 0|8@1+ (1,0) [0|255] \"\" N\n";
+  CHECK_EQ(error_of(" SG_ X" + tail + " SG_ Y m0" + tail),
+           std::string("DBC line 3: multiplexed signal 'Y' in message 'A' has no multiplexor"));
+  CHECK_EQ(error_of(" SG_ Y m0M" + tail),
+           std::string("DBC line 2: multiplexed signal 'Y' in message 'A' has no multiplexor"));
+  CHECK_EQ(error_of(" SG_ X M" + tail + " SG_ Y M" + tail),
+           std::string("DBC line 3: signal 'Y' is a second multiplexor in message 'A'"));
+  CHECK_EQ(error_of(" SG_ X M" + tail + " SG_ Y m256" + tail),
+           std::string("DBC line 3: multiplexor 'X' cannot hold value 256 of signal 'Y'"));
+  CHECK_EQ(error_of(" SG_ X M" + tail + " SG_ Y m255" + tail), std::string());
+  CHECK_EQ(error_of(" SG_ X M : 0|8@1- (1,0) [0|0] \"\" N\n SG_ Y m128" + tail),
+           std::string("DBC line 3: multiplexor 'X' cannot hold value 128 of signal 'Y'"));
+  CHECK(!error_of(" SG_ X M" + tail + " SG_ Y m99999999999999999999" + tail).empty());
+  CHECK(!error_of(" SG_ X m" + tail).empty());
+  CHECK(!error_of("SG_MUL_VAL_ 1 Y X ;\n").empty());
+}
+
+TEST(dbc, skips_extended_multiplexing_but_keeps_other_signals) {
+  const Database nested = Database::load(std::string(CANBUS_FIXTURE_DIR) + "/extended_mux.dbc");
+  CHECK_EQ(nested.skipped_multiplexed(), std::size_t{2});
+  const Message& message = *nested.find(1280, false);
+  CHECK_EQ(message.signals.size(), std::size_t{2});
+  CHECK_EQ(signal_of(message, "Root").name, std::string("Root"));
+  CHECK_EQ(signal_of(message, "Plain").name, std::string("Plain"));
+
+  // SG_MUL_VAL_ alone marks its message as extended; other messages are unaffected.
+  std::istringstream in(
+      "BO_ 1 A: 8 N\n"
+      " SG_ X M : 0|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Y m0 : 8|8@1+ (1,0) [0|255] \"\" N\n"
+      "BO_ 2 B: 8 N\n"
+      " SG_ X M : 0|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Y m0 : 8|8@1+ (1,0) [0|255] \"\" N\n"
+      "SG_MUL_VAL_ 1 Y X 0-3, 5-5;\n"
+      "SG_MUL_VAL_ 99 Y X 0-3;\n");
+  const Database ranges = Database::parse(in);
+  CHECK_EQ(ranges.skipped_multiplexed(), std::size_t{1});
+  CHECK_EQ(ranges.find(1, false)->signals.size(), std::size_t{1});
+  CHECK_EQ(ranges.find(2, false)->signals.size(), std::size_t{2});
 }
 
 TEST(dbc, decodes_little_endian_with_scale_and_offset) {

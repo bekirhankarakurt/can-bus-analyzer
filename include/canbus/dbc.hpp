@@ -28,6 +28,9 @@ struct Signal {
   double maximum = 0.0;
   std::string unit;
   std::map<std::int64_t, std::string> value_names;  ///< raw value -> VAL_ description
+  bool is_multiplexor = false;                      ///< marked M: selects the active m<N> signals
+  /// Set for signals marked m<N>: present only while the raw multiplexor value equals N.
+  std::optional<std::int64_t> multiplex_value;
 };
 
 struct Message {
@@ -60,7 +63,11 @@ struct DecodedSignal {
 /// Declared [minimum, maximum] if set, otherwise the range the raw bits can represent.
 [[nodiscard]] std::pair<double, double> physical_range(const Signal& signal);
 
-/// Decodes every signal of `message` that fits in the frame payload.
+/// The signal of `message` marked as multiplexor (M), or nullptr if there is none.
+[[nodiscard]] const Signal* find_multiplexor(const Message& message) noexcept;
+
+/// Decodes every signal of `message` that fits in the frame payload. Multiplexed signals
+/// are included only when the multiplexor value in the frame selects them.
 [[nodiscard]] std::vector<DecodedSignal> decode_message(const Message& message,
                                                         const CanFrame& frame);
 
@@ -74,15 +81,19 @@ struct DecodedSignal {
 class Database {
  public:
   /// Supports BO_, SG_ (both byte orders, signed/unsigned, factor/offset),
-  /// VAL_ value tables and BA_ "GenMsgCycleTime". Multiplexed signals are
+  /// simple multiplexing (one M signal, any number of m<N> signals), VAL_ value
+  /// tables and BA_ "GenMsgCycleTime". Extended multiplexing (m<N>M markers or
+  /// SG_MUL_VAL_) is not supported: every multiplexed signal of such a message is
   /// skipped and counted. VAL_TABLE_ definitions are ignored, as are VAL_
   /// entries whose message or signal is unknown. Throws std::runtime_error
-  /// with a line number on malformed input.
+  /// with a line number on malformed input, including a multiplexed signal
+  /// without a multiplexor and a message with two multiplexors.
   [[nodiscard]] static Database parse(std::istream& in);
   [[nodiscard]] static Database load(const std::string& path);
 
   [[nodiscard]] const Message* find(std::uint32_t id, bool extended) const noexcept;
   [[nodiscard]] const std::vector<Message>& messages() const noexcept { return messages_; }
+  /// Number of signals skipped because their message uses extended multiplexing.
   [[nodiscard]] std::size_t skipped_multiplexed() const noexcept { return skipped_multiplexed_; }
 
  private:
