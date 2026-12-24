@@ -25,8 +25,9 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Smoke run
         run: |
-          ./build/canscan generate tests/fixtures/sample.dbc --speed 0 -n 100 > run.log
+          ./build/canscan generate tests/fixtures/sample.dbc --speed 0 -n 400 > run.log
           ./build/canscan stats --replay run.log --speed 0
+          ./build/canscan stats --replay run.log --speed 0 --data-bitrate 2000000
 
   sanitizers:
     name: gcc + ASan/UBSan
