@@ -46,7 +46,8 @@ Options:
       --speed X          Playback speed for --replay/--generate/replay/generate (default 1, 0 = no delay)
       --loop             Repeat the log endlessly (replay, --replay)
       --live             Refreshing table instead of a scrolling stream (monitor)
-      --bitrate BPS      Nominal bit rate for the load estimate (default 500000)
+      --bitrate BPS      Nominal bit rate for the bus load (default 500000)
+      --data-bitrate BPS CAN FD data phase bit rate for the bus load (default: --bitrate)
   -h, --help             Show this help
 
 Press Ctrl-C to stop a running command.
@@ -73,6 +74,7 @@ struct Options {
   double duration = 0.0;
   std::uint64_t count = 0;
   std::uint32_t bitrate = 500000;
+  std::optional<std::uint32_t> data_bitrate;
   bool loop = false;
   bool live = false;
 };
@@ -91,6 +93,14 @@ std::uint64_t parse_integer(const std::string& option, const std::string& text) 
     throw UsageError("option " + option + " needs a non-negative integer, got '" + text + "'");
   }
   return std::strtoull(text.c_str(), nullptr, 10);
+}
+
+std::uint32_t parse_bitrate(const std::string& option, const std::string& text) {
+  const std::uint64_t bitrate = parse_integer(option, text);
+  if (bitrate == 0 || bitrate > 0xFFFFFFFFULL) {
+    throw UsageError("option " + option + " must be between 1 and 4294967295");
+  }
+  return static_cast<std::uint32_t>(bitrate);
 }
 
 Options parse_args(const std::vector<std::string>& args) {
@@ -146,11 +156,9 @@ Options parse_args(const std::vector<std::string>& args) {
     } else if (arg == "--speed") {
       o.speed = parse_number(arg, value());
     } else if (arg == "--bitrate") {
-      const std::uint64_t bitrate = parse_integer(arg, value());
-      if (bitrate == 0 || bitrate > 0xFFFFFFFFULL) {
-        throw UsageError("option --bitrate must be between 1 and 4294967295");
-      }
-      o.bitrate = static_cast<std::uint32_t>(bitrate);
+      o.bitrate = parse_bitrate(arg, value());
+    } else if (arg == "--data-bitrate") {
+      o.data_bitrate = parse_bitrate(arg, value());
     } else if (arg == "--loop") {
       o.loop = true;
     } else if (arg == "--live") {
@@ -197,6 +205,9 @@ void validate(const Options& o) {
   }
   if (o.live && o.command != Command::Monitor) {
     throw UsageError("--live is only available for monitor");
+  }
+  if (o.data_bitrate && *o.data_bitrate < o.bitrate) {
+    throw UsageError("--data-bitrate must not be lower than --bitrate");
   }
   const Input input = input_kind(o);
   if (input == Input::Generate && o.speed == 0.0 && o.count == 0 && o.duration == 0.0) {
@@ -310,7 +321,7 @@ int run_monitor(const Options& o, Session& session, const FilterSet& filters,
                 const std::atomic<bool>& stop, std::ostream& out) {
   const Database* db = session.decoder ? &*session.decoder : nullptr;
   const std::string iface = session.source->name();
-  StatsCollector stats(o.bitrate);
+  StatsCollector stats(o.bitrate, o.data_bitrate.value_or(o.bitrate));
   LiveView view(db);
   constexpr auto kRefresh = std::chrono::milliseconds(200);
   constexpr const char* kClearScreen = "\x1b[H\x1b[2J";
@@ -356,7 +367,7 @@ int run_record(const Options& o, Session& session, const FilterSet& filters,
 
 int run_stats(const Options& o, Session& session, const FilterSet& filters,
               const std::atomic<bool>& stop, std::ostream& out) {
-  StatsCollector stats(o.bitrate);
+  StatsCollector stats(o.bitrate, o.data_bitrate.value_or(o.bitrate));
   pump(*session.source, filters, o, stop, [&](const CanFrame& frame) { stats.add(frame); });
   out << format_report(stats.snapshot());
   return 0;

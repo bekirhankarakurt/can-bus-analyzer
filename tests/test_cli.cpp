@@ -139,6 +139,17 @@ TEST(cli, stats_reports_load_and_ids) {
   CHECK(contains(r.out, "18FEF100"));
 }
 
+TEST(cli, stats_applies_the_data_bitrate) {
+  const Result nominal = run({"stats", "--replay", fixture("sample.log"), "--speed", "0"});
+  CHECK(contains(nominal.out, "Bus load  4.45 % of 500000 bit/s, CAN FD data phase at 500000 bit/s\n"));
+  const Result fast = run({"stats", "--replay", fixture("sample.log"), "--speed", "0", "--data-bitrate", "2000000"});
+  CHECK_EQ(fast.code, 0);
+  CHECK(contains(fast.out, "Bus load  3.72 % of 500000 bit/s, CAN FD data phase at 2000000 bit/s\n"));
+  const Result live = run({"monitor", "--live", "--replay", fixture("sample.log"), "--speed", "0",
+                           "--data-bitrate", "2000000"});
+  CHECK(contains(live.out, "load 3.72 %"));
+}
+
 TEST(cli, usage_errors_return_two) {
   CHECK_EQ(run({}).code, 2);
   CHECK_EQ(run({"bogus"}).code, 2);
@@ -152,6 +163,10 @@ TEST(cli, usage_errors_return_two) {
   CHECK_EQ(run({"monitor", "--replay"}).code, 2);
   CHECK_EQ(run({"monitor", "--replay", fixture("sample.log"), "-f", "zz"}).code, 2);
   CHECK_EQ(run({"monitor", "--replay", fixture("sample.log"), "--bitrate", "0"}).code, 2);
+  for (const char* rate : {"0", "4294967296", "2M", "-1", "", "499999"}) {
+    CHECK_EQ(run({"stats", "--replay", fixture("sample.log"), "--data-bitrate", rate}).code, 2);
+  }
+  CHECK_EQ(run({"stats", "--replay", fixture("sample.log"), "--data-bitrate"}).code, 2);
 }
 
 TEST(cli, runtime_errors_return_one_with_message) {
