@@ -215,24 +215,15 @@ void validate(const Options& o) {
   }
 }
 
-Database load_dbc(const std::string& path, std::ostream& err) {
-  Database db = Database::load(path);
-  if (db.skipped_multiplexed() != 0) {
-    err << "warning: " << db.skipped_multiplexed() << " multiplexed signal(s) in '" << path
-        << "' use extended multiplexing, which is not supported, and were skipped\n";
-  }
-  return db;
-}
-
 struct Session {
   std::unique_ptr<FrameSource> source;
   std::optional<Database> decoder;
 };
 
-Session open_session(const Options& o, const std::atomic<bool>& stop, std::ostream& err) {
+Session open_session(const Options& o, const std::atomic<bool>& stop) {
   Session session;
   if (!o.dbc_file.empty()) {
-    session.decoder = load_dbc(o.dbc_file, err);
+    session.decoder = Database::load(o.dbc_file);
   }
   const Input kind = input_kind(o);
   if (kind == Input::Interface) {
@@ -244,7 +235,7 @@ Session open_session(const Options& o, const std::atomic<bool>& stop, std::ostre
     session.source = std::make_unique<LogSource>(read_log_file(path), o.loop);
   } else {
     const std::string& path = o.command == Command::Generate ? o.positional : o.generate_file;
-    const Database generator_db = load_dbc(path, err);
+    const Database generator_db = Database::load(path);
     if (!session.decoder) {
       session.decoder = generator_db;
     }
@@ -397,7 +388,7 @@ int run_cli(const std::vector<std::string>& args, std::ostream& out, std::ostrea
     }
     validate(options);
     const FilterSet filters = build_filters(options);
-    Session session = open_session(options, stop, err);
+    Session session = open_session(options, stop);
     switch (options.command) {
       case Command::Monitor:
         return run_monitor(options, session, filters, stop, out);

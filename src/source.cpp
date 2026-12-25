@@ -6,12 +6,16 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <map>
 #include <ostream>
 #include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace canbus {
 namespace {
@@ -29,8 +33,46 @@ std::mt19937::result_type seed_for(double start) noexcept {
   return static_cast<std::mt19937::result_type>(bits);
 }
 
+const Signal* find_named(const Message& message, const std::string& name) {
+  const auto it = std::find_if(message.signals.begin(), message.signals.end(),
+                               [&](const Signal& signal) { return signal.name == name; });
+  return it == message.signals.end() ? nullptr : &*it;
+}
+
+bool ranges_contain(const std::vector<MultiplexRange>& ranges, std::int64_t raw) {
+  return std::any_of(ranges.begin(), ranges.end(),
+                     [raw](const MultiplexRange& range) { return raw >= range.lo && raw <= range.hi; });
+}
+
+bool range_contains(const Signal& signal, std::int64_t raw) {
+  return ranges_contain(signal.multiplex_ranges, raw);
+}
+
+bool is_simple_multiplex(const Message& message) {
+  const Signal* root = find_multiplexor(message);
+  if (root == nullptr) {
+    return false;
+  }
+  unsigned multiplexors = 0;
+  for (const Signal& signal : message.signals) {
+    if (signal.is_multiplexor) {
+      ++multiplexors;
+    }
+    if (signal.multiplexor.empty()) {
+      continue;
+    }
+    if (signal.multiplexor != root->name || signal.multiplex_ranges.size() != 1 ||
+        signal.multiplex_ranges.front().lo != signal.multiplex_ranges.front().hi ||
+        !signal.multiplex_value ||
+        signal.multiplex_ranges.front().lo != *signal.multiplex_value) {
+      return false;
+    }
+  }
+  return multiplexors == 1;
+}
+
 std::vector<std::int64_t> multiplex_pages(const Message& message) {
-  if (find_multiplexor(message) == nullptr) {
+  if (!is_simple_multiplex(message)) {
     return {};
   }
   std::set<std::int64_t> pages;
@@ -40,6 +82,104 @@ std::vector<std::int64_t> multiplex_pages(const Message& message) {
     }
   }
   return {pages.begin(), pages.end()};
+}
+
+void append_unique(std::vector<std::int64_t>& values, std::int64_t value) {
+  if (std::find(values.begin(), values.end(), value) == values.end()) {
+    values.push_back(value);
+  }
+}
+
+std::vector<std::int64_t> representatives(const Signal& parent,
+                                          const std::vector<MultiplexRange>& ranges) {
+  std::vector<std::int64_t> named;
+  for (const auto& entry : parent.value_names) {
+    if (ranges_contain(ranges, entry.first)) {
+      named.push_back(entry.first);
+    }
+  }
+  if (!named.empty()) {
+    return named;
+  }
+  std::vector<std::int64_t> values;
+  for (const MultiplexRange& range : ranges) {
+    append_unique(values, range.lo);
+    if (range.hi != range.lo) {
+      append_unique(values, range.hi);
+    }
+  }
+  return values;
+}
+
+using MuxPlan = std::map<std::string, std::int64_t>;
+
+void fill_chain(MuxPlan& plan, const Message& message, const Signal& signal,
+                std::int64_t parent_value) {
+  const Signal* current = &signal;
+  std::int64_t chosen = parent_value;
+  while (!current->multiplexor.empty()) {
+    plan[current->multiplexor] = chosen;
+    const Signal* parent = find_named(message, current->multiplexor);
+    if (parent == nullptr || parent->multiplexor.empty()) {
+      return;
+    }
+    const Signal* ancestor = find_named(message, parent->multiplexor);
+    if (ancestor == nullptr) {
+      return;
+    }
+    const std::vector<std::int64_t> options = representatives(*ancestor, parent->multiplex_ranges);
+    if (options.empty()) {
+      return;
+    }
+    chosen = options.front();
+    current = parent;
+  }
+}
+
+std::vector<MuxPlan> multiplex_plans(const Message& message) {
+  if (find_multiplexor(message) == nullptr || is_simple_multiplex(message)) {
+    return {};
+  }
+  std::vector<MuxPlan> plans;
+  for (const Signal& signal : message.signals) {
+    if (signal.multiplexor.empty()) {
+      continue;
+    }
+    const Signal* parent = find_named(message, signal.multiplexor);
+    if (parent == nullptr) {
+      continue;
+    }
+    for (const std::int64_t value : representatives(*parent, signal.multiplex_ranges)) {
+      MuxPlan plan;
+      fill_chain(plan, message, signal, value);
+      plans.push_back(std::move(plan));
+    }
+  }
+  return plans;
+}
+
+bool selected_by_plan(const Message& message, const Signal& signal, const MuxPlan& plan) {
+  const Signal* current = &signal;
+  std::set<std::string> seen;
+  while (!current->multiplexor.empty()) {
+    if (!seen.insert(current->name).second) {
+      return false;
+    }
+    const auto found = plan.find(current->multiplexor);
+    if (found == plan.end() || !range_contains(*current, found->second)) {
+      return false;
+    }
+    current = find_named(message, current->multiplexor);
+    if (current == nullptr) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void encode_raw(const Signal& signal, std::int64_t raw, CanFrame& frame) {
+  const double physical = static_cast<double>(raw) * signal.factor + signal.offset;
+  (void)encode_signal(signal, physical, frame.data.data(), frame.len);
 }
 
 }  // namespace
@@ -73,6 +213,7 @@ GeneratorSource::GeneratorSource(const Database& db, double start_time)
     Slot slot;
     slot.message = message;
     slot.pages = multiplex_pages(message);
+    slot.mux_plans = multiplex_plans(message);
     const unsigned configured = message.cycle_ms.value_or(0);
     slot.period_s = (configured > 0 ? configured : kDefaultCycleMs) / 1000.0;
     slots_.push_back(std::move(slot));
@@ -102,18 +243,30 @@ ReadStatus GeneratorSource::next(CanFrame& out) {
   out.brs = out.fd;
   out.timestamp = when;
   std::optional<std::int64_t> page;
+  const MuxPlan* plan = nullptr;
   if (!earliest->pages.empty()) {
     page = earliest->pages[static_cast<std::size_t>(earliest->tick % earliest->pages.size())];
+  } else if (!earliest->mux_plans.empty()) {
+    plan = &earliest->mux_plans[static_cast<std::size_t>(earliest->tick % earliest->mux_plans.size())];
   }
   for (std::size_t i = 0; i < message.signals.size(); ++i) {
     const Signal& signal = message.signals[i];
-    if (signal.multiplex_value && signal.multiplex_value != page) {
+    if (page && signal.multiplex_value && signal.multiplex_value != page) {
+      continue;
+    }
+    if (plan != nullptr && !selected_by_plan(message, signal, *plan)) {
       continue;
     }
     if (signal.is_multiplexor && page) {
-      const double physical = static_cast<double>(*page) * signal.factor + signal.offset;
-      (void)encode_signal(signal, physical, out.data.data(), out.len);
+      encode_raw(signal, *page, out);
       continue;
+    }
+    if (plan != nullptr && signal.is_multiplexor) {
+      const auto found = plan->find(signal.name);
+      if (found != plan->end()) {
+        encode_raw(signal, found->second, out);
+        continue;
+      }
     }
     // Named values are a closed set. A sweep would emit raw numbers the table
     // never describes, so pick one of the listed raw values instead.

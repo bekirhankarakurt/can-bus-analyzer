@@ -170,3 +170,15 @@ TEST(live, works_without_a_database) {
   view.update(frame(0x123, 2, 0));
   CHECK(view.render(StatsSnapshot{}).find("123") != std::string::npos);
 }
+
+TEST(live, nested_multiplex_pages_keep_their_last_values) {
+  const Database db = Database::load(std::string(CANBUS_FIXTURE_DIR) + "/extended_mux.dbc");
+  LiveView view(&db);
+  view.update(parse_line("(1.0) vcan0 500#00012A0700000000")->frame);
+  view.update(parse_line("(1.1) vcan0 500#01012A0800000000")->frame);
+  const std::string text = view.render(StatsSnapshot{});
+  CHECK(text.find("Root=1") != std::string::npos);
+  CHECK(text.find("Plain=8") != std::string::npos);
+  CHECK(text.find("Branch=1") != std::string::npos);
+  CHECK(text.find("Leaf=42") != std::string::npos);
+}

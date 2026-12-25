@@ -178,11 +178,18 @@ TEST(cli, runtime_errors_return_one_with_message) {
   CHECK_EQ(run({"monitor", "--replay", fixture("sample.log"), "--dbc", "/nonexistent.dbc"}).code, 1);
 }
 
-TEST(cli, extended_multiplexing_produces_a_warning) {
-  const Result r = run({"stats", "--replay", fixture("sample.log"), "--dbc", fixture("extended_mux.dbc"), "--speed", "0"});
+TEST(cli, monitor_decodes_a_nested_multiplexed_log) {
+  const std::string path = temp_file("nested.log");
+  std::ofstream(path) << "(1.000000) vcan0 500#00012A0700000000\n"
+                         "(1.100000) vcan0 500#0000550900000000\n"
+                         "(1.200000) vcan0 500#01012A0800000000\n";
+  const Result r = run({"monitor", "--replay", path, "--dbc", fixture("extended_mux.dbc"), "--speed", "0"});
+  std::filesystem::remove(path);
   CHECK_EQ(r.code, 0);
-  CHECK(contains(r.err, "2 multiplexed signal(s)"));
-  CHECK(contains(r.err, "extended multiplexing"));
+  CHECK(r.err.find("multiplex") == std::string::npos);
+  CHECK(contains(r.out, "Nested  Root=0  Branch=1  Leaf=42  Plain=7\n"));
+  CHECK(contains(r.out, "Nested  Root=0  Branch=0  Plain=9\n"));
+  CHECK(contains(r.out, "Nested  Root=1  Plain=8\n"));
 }
 
 TEST(cli, monitor_decodes_the_selected_multiplexed_signal) {

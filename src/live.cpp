@@ -26,6 +26,22 @@ void LiveView::update(const CanFrame& frame) {
   Entry& entry = entries_[frame.id | (frame.extended ? (1ULL << 32) : 0ULL)];
   entry.last = frame;
   ++entry.count;
+  if (db_ == nullptr) {
+    return;
+  }
+  const Message* message = db_->find(frame.id, frame.extended);
+  if (message == nullptr) {
+    return;
+  }
+  // Only multiplexed signals outlive the frame that carried them.
+  for (const Signal& signal : message->signals) {
+    if (signal.multiplexor.empty()) {
+      entry.signals.erase(signal.name);
+    }
+  }
+  for (const DecodedSignal& decoded : decode_message(*message, frame)) {
+    entry.signals[decoded.signal->name] = decoded;
+  }
 }
 
 std::string LiveView::render(const StatsSnapshot& stats) const {
@@ -44,8 +60,11 @@ std::string LiveView::render(const StatsSnapshot& stats) const {
        << (message != nullptr ? message->name : std::string("-")) << std::right << std::setw(8)
        << entry.count << "  " << format_data(frame) << '\n';
     if (message != nullptr) {
-      for (const DecodedSignal& decoded : decode_message(*message, frame)) {
-        os << "            " << format_signal(decoded) << '\n';
+      for (const Signal& signal : message->signals) {
+        const auto found = entry.signals.find(signal.name);
+        if (found != entry.signals.end()) {
+          os << "            " << format_signal(found->second) << '\n';
+        }
       }
     }
   }
