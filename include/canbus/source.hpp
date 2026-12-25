@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <chrono>
 #include <iosfwd>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -59,9 +60,11 @@ class LogSource final : public FrameSource {
 /// Synthesizes traffic from a DBC: every message is emitted at its GenMsgCycleTime
 /// (100 ms if unset). A signal with a value table takes one of those raw values,
 /// chosen with the generator RNG; every other signal sweeps its range on a sine
-/// wave. A multiplexed message cycles through its defined multiplexor values in
-/// ascending order, one per frame, and carries only the signals of the current one.
-/// Fully deterministic for a given start time. Never ends.
+/// wave. A simple multiplexed message cycles through its defined multiplexor
+/// values in ascending order, one per frame, and carries only the signals of the
+/// current one. Nested multiplexing cycles through parent-chain assignments that
+/// cover every multiplexed signal. Fully deterministic for a given start time.
+/// Never ends.
 class GeneratorSource final : public FrameSource {
  public:
   GeneratorSource(const Database& db, double start_time);
@@ -71,7 +74,8 @@ class GeneratorSource final : public FrameSource {
  private:
   struct Slot {
     Message message;
-    std::vector<std::int64_t> pages;  // multiplexor values with signals; empty if not multiplexed
+    std::vector<std::int64_t> pages;  // simple multiplexor values; empty if unused
+    std::vector<std::map<std::string, std::int64_t>> mux_plans;  // nested parent values
     double period_s = 0.1;
     std::uint64_t tick = 0;
   };

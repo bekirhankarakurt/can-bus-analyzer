@@ -16,6 +16,12 @@ namespace canbus {
 enum class ByteOrder : std::uint8_t { LittleEndian, BigEndian };  ///< DBC @1 = Intel, @0 = Motorola
 enum class Sign : std::uint8_t { Unsigned, Signed };
 
+/// Inclusive raw-value interval of a parent multiplexor that selects a signal.
+struct MultiplexRange {
+  std::int64_t lo = 0;
+  std::int64_t hi = 0;
+};
+
 struct Signal {
   std::string name;
   unsigned start_bit = 0;  ///< LSB for little endian, MSB for big endian (DBC convention)
@@ -28,9 +34,14 @@ struct Signal {
   double maximum = 0.0;
   std::string unit;
   std::map<std::int64_t, std::string> value_names;  ///< raw value -> VAL_ description
-  bool is_multiplexor = false;                      ///< marked M: selects the active m<N> signals
-  /// Set for signals marked m<N>: present only while the raw multiplexor value equals N.
+  bool is_multiplexor = false;  ///< marked M or m<N>M: may select child signals
+  /// Set for signals marked m<N> or m<N>M: the N written on the SG_ line.
   std::optional<std::int64_t> multiplex_value;
+  /// Parent multiplexor name. Empty when the signal is not multiplexed.
+  std::string multiplexor;
+  /// Parent raw values that make this signal present. Empty when not multiplexed.
+  /// SG_MUL_VAL_ fills these ranges; otherwise a multiplexed signal uses N-N.
+  std::vector<MultiplexRange> multiplex_ranges;
 };
 
 struct Message {
@@ -63,11 +74,13 @@ struct DecodedSignal {
 /// Declared [minimum, maximum] if set, otherwise the range the raw bits can represent.
 [[nodiscard]] std::pair<double, double> physical_range(const Signal& signal);
 
-/// The signal of `message` marked as multiplexor (M), or nullptr if there is none.
+/// The root multiplexor of `message` (the signal marked M), or nullptr if there is none.
 [[nodiscard]] const Signal* find_multiplexor(const Message& message) noexcept;
 
-/// Decodes every signal of `message` that fits in the frame payload. Multiplexed signals
-/// are included only when the multiplexor value in the frame selects them.
+/// Decodes every signal of `message` that fits in the frame payload. A multiplexed
+/// signal is included only when its whole parent chain is selected: each parent is
+/// present and its raw value lies in one of the child's ranges. A parent that does
+/// not fit in the frame selects nothing below it.
 [[nodiscard]] std::vector<DecodedSignal> decode_message(const Message& message,
                                                         const CanFrame& frame);
 
@@ -81,25 +94,21 @@ struct DecodedSignal {
 class Database {
  public:
   /// Supports BO_, SG_ (both byte orders, signed/unsigned, factor/offset),
-  /// simple multiplexing (one M signal, any number of m<N> signals), VAL_ value
-  /// tables and BA_ "GenMsgCycleTime". Extended multiplexing (m<N>M markers or
-  /// SG_MUL_VAL_) is not supported: every multiplexed signal of such a message is
-  /// skipped and counted. VAL_TABLE_ definitions are ignored, as are VAL_
-  /// entries whose message or signal is unknown. Throws std::runtime_error
-  /// with a line number on malformed input, including a multiplexed signal
-  /// without a multiplexor and a message with two multiplexors.
+  /// simple and extended multiplexing (M, m<N>, m<N>M and SG_MUL_VAL_), VAL_
+  /// value tables and BA_ "GenMsgCycleTime". VAL_TABLE_ definitions are ignored,
+  /// as are VAL_ entries whose message or signal is unknown and SG_MUL_VAL_
+  /// statements whose message id is unknown. Throws std::runtime_error with a
+  /// line number on malformed input, including a multiplexed signal without a
+  /// root multiplexor, a second root M, and invalid SG_MUL_VAL_ relationships.
   [[nodiscard]] static Database parse(std::istream& in);
   [[nodiscard]] static Database load(const std::string& path);
 
   [[nodiscard]] const Message* find(std::uint32_t id, bool extended) const noexcept;
   [[nodiscard]] const std::vector<Message>& messages() const noexcept { return messages_; }
-  /// Number of signals skipped because their message uses extended multiplexing.
-  [[nodiscard]] std::size_t skipped_multiplexed() const noexcept { return skipped_multiplexed_; }
 
  private:
   std::vector<Message> messages_;
   std::map<std::uint64_t, std::size_t> index_;
-  std::size_t skipped_multiplexed_ = 0;
 };
 
 }  // namespace canbus

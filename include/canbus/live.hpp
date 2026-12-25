@@ -11,8 +11,9 @@
 namespace canbus {
 
 /// Keeps the latest frame per identifier and renders a refreshable table with the
-/// decoded signal values underneath each row. `db` may be null (raw view only) and
-/// must outlive the view.
+/// decoded signal values underneath each row. Multiplexed signals keep the last
+/// value decoded while they were present, so pages that are not in the latest
+/// frame stay visible. `db` may be null (raw view only) and must outlive the view.
 class LiveView {
  public:
   explicit LiveView(const Database* db) noexcept : db_(db) {}
@@ -24,6 +25,7 @@ class LiveView {
   struct Entry {
     CanFrame last;
     std::uint64_t count = 0;
+    std::map<std::string, DecodedSignal> signals;  ///< last decoded value per signal name
   };
 
   const Database* db_;

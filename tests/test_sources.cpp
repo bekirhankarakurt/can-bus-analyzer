@@ -1,7 +1,10 @@
 #include <atomic>
 #include <chrono>
+#include <set>
 #include <sstream>
+#include <string>
 
+#include "canbus/dbc.hpp"
 #include "canbus/socketcan.hpp"
 #include "canbus/source.hpp"
 #include "test_framework.hpp"
@@ -169,6 +172,103 @@ TEST(sources, generator_cycles_through_multiplexor_values) {
     const std::string line = format_frame(f, "gen0");
     CHECK_EQ(line.substr(line.find('#') + 1), std::string(expected));
   }
+}
+
+TEST(sources, generator_covers_every_nested_multiplexed_signal) {
+  const Database db = Database::load(std::string(CANBUS_FIXTURE_DIR) + "/extended_mux.dbc");
+  GeneratorSource gen(db, 0.0);
+  std::set<std::string> seen;
+  for (int i = 0; i < 16; ++i) {
+    CanFrame frame;
+    CHECK(gen.next(frame) == ReadStatus::Frame);
+    const Message* message = db.find(frame.id, frame.extended);
+    CHECK(message != nullptr);
+    if (message == nullptr) {
+      return;
+    }
+    const auto decoded = decode_message(*message, frame);
+    std::set<std::string> present;
+    for (const DecodedSignal& item : decoded) {
+      present.insert(item.signal->name);
+      seen.insert(item.signal->name);
+      const Signal* current = item.signal;
+      while (!current->multiplexor.empty()) {
+        CHECK(present.count(current->multiplexor) != 0);
+        const DecodedSignal* parent = nullptr;
+        for (const DecodedSignal& candidate : decoded) {
+          if (candidate.signal->name == current->multiplexor) {
+            parent = &candidate;
+          }
+        }
+        CHECK(parent != nullptr && parent->raw.has_value());
+        if (parent == nullptr || !parent->raw.has_value()) {
+          return;
+        }
+        bool in_range = false;
+        for (const MultiplexRange& range : current->multiplex_ranges) {
+          in_range = in_range || (*parent->raw >= range.lo && *parent->raw <= range.hi);
+        }
+        CHECK(in_range);
+        current = parent->signal;
+      }
+    }
+    CHECK(present.count("Root") != 0);
+    CHECK(present.count("Plain") != 0);
+  }
+  CHECK(seen.count("Branch") != 0);
+  CHECK(seen.count("Leaf") != 0);
+}
+
+TEST(sources, generator_leaves_inactive_overlapping_signals_unwritten) {
+  std::istringstream in(
+      "BO_ 10 Pages: 2 N\n"
+      " SG_ Mux M : 0|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Low m0 : 8|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ High m1 : 8|8@1+ (1,0) [0|255] \"\" N\n"
+      "VAL_ 10 Low 17 \"Low\" ;\n"
+      "VAL_ 10 High 34 \"High\" ;\n");
+  GeneratorSource gen(Database::parse(in), 0.0);
+  CanFrame first;
+  CanFrame second;
+  CHECK(gen.next(first) == ReadStatus::Frame);
+  CHECK(gen.next(second) == ReadStatus::Frame);
+  CHECK_EQ(static_cast<int>(first.data[0]), 0);
+  CHECK_EQ(static_cast<int>(first.data[1]), 17);
+  CHECK_EQ(static_cast<int>(second.data[0]), 1);
+  CHECK_EQ(static_cast<int>(second.data[1]), 34);
+}
+
+TEST(sources, generator_prefers_named_multiplexor_values_inside_ranges) {
+  std::istringstream in(
+      "BO_ 1 A: 2 N\n"
+      " SG_ Mux M : 0|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Wide m0 : 8|8@1+ (1,0) [0|255] \"\" N\n"
+      "SG_MUL_VAL_ 1 Wide Mux 0-5;\n"
+      "VAL_ 1 Mux 2 \"Two\" 9 \"Nine\" ;\n"
+      "VAL_ 1 Wide 7 \"Seven\" ;\n");
+  const Database db = Database::parse(in);
+  GeneratorSource gen(db, 0.0);
+  bool saw_two = false;
+  for (int i = 0; i < 4; ++i) {
+    CanFrame frame;
+    CHECK(gen.next(frame) == ReadStatus::Frame);
+    const auto decoded = decode_message(*db.find(1, false), frame);
+    CHECK(decoded.size() >= 1);
+    if (decoded.empty() || !decoded[0].raw.has_value()) {
+      return;
+    }
+    CHECK_EQ(*decoded[0].raw, std::int64_t{2});
+    saw_two = true;
+    bool saw_wide = false;
+    for (const DecodedSignal& item : decoded) {
+      if (item.signal->name == "Wide") {
+        saw_wide = true;
+        CHECK_EQ(format_signal(item), std::string("Wide=7 (Seven)"));
+      }
+    }
+    CHECK(saw_wide);
+  }
+  CHECK(saw_two);
 }
 
 TEST(sources, generator_rejects_empty_database) {

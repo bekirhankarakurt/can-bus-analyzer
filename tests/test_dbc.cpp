@@ -60,13 +60,18 @@ TEST(dbc, extended_ids_are_distinct_from_standard) {
 
 TEST(dbc, parses_multiplexor_and_multiplexed_markers) {
   const Database db = fixture();
-  CHECK_EQ(db.skipped_multiplexed(), std::size_t{0});
   const Message& diagnostics = *db.find(1024, false);
   CHECK_EQ(diagnostics.signals.size(), std::size_t{3});
   CHECK(find_multiplexor(diagnostics) == &signal_of(diagnostics, "Page"));
   CHECK(!signal_of(diagnostics, "Page").multiplex_value.has_value());
+  CHECK(signal_of(diagnostics, "Page").multiplexor.empty());
   CHECK(signal_of(diagnostics, "PageData").multiplex_value == std::int64_t{0});
+  CHECK_EQ(signal_of(diagnostics, "PageData").multiplexor, std::string("Page"));
+  CHECK_EQ(signal_of(diagnostics, "PageData").multiplex_ranges.size(), std::size_t{1});
+  CHECK_EQ(signal_of(diagnostics, "PageData").multiplex_ranges.front().lo, std::int64_t{0});
+  CHECK_EQ(signal_of(diagnostics, "PageData").multiplex_ranges.front().hi, std::int64_t{0});
   CHECK(signal_of(diagnostics, "PageTemp").multiplex_value == std::int64_t{1});
+  CHECK_EQ(signal_of(diagnostics, "PageTemp").multiplexor, std::string("Page"));
   CHECK(!signal_of(diagnostics, "PageTemp").is_multiplexor);
   CHECK(find_multiplexor(*db.find(256, false)) == nullptr);
 }
@@ -146,16 +151,91 @@ TEST(dbc, rejects_invalid_multiplexing) {
   CHECK(!error_of("SG_MUL_VAL_ 1 Y X ;\n").empty());
 }
 
-TEST(dbc, skips_extended_multiplexing_but_keeps_other_signals) {
+TEST(dbc, parses_nested_extended_multiplexing_fixture) {
   const Database nested = Database::load(std::string(CANBUS_FIXTURE_DIR) + "/extended_mux.dbc");
-  CHECK_EQ(nested.skipped_multiplexed(), std::size_t{2});
   const Message& message = *nested.find(1280, false);
-  CHECK_EQ(message.signals.size(), std::size_t{2});
-  CHECK_EQ(signal_of(message, "Root").name, std::string("Root"));
-  CHECK_EQ(signal_of(message, "Plain").name, std::string("Plain"));
+  CHECK_EQ(message.signals.size(), std::size_t{4});
+  CHECK(find_multiplexor(message) == &signal_of(message, "Root"));
+  CHECK(signal_of(message, "Branch").is_multiplexor);
+  CHECK(signal_of(message, "Branch").multiplex_value == std::int64_t{0});
+  CHECK_EQ(signal_of(message, "Branch").multiplexor, std::string("Root"));
+  CHECK_EQ(signal_of(message, "Branch").multiplex_ranges.front().lo, std::int64_t{0});
+  CHECK_EQ(signal_of(message, "Leaf").multiplexor, std::string("Branch"));
+  CHECK_EQ(signal_of(message, "Leaf").multiplex_ranges.front().lo, std::int64_t{1});
+  CHECK(signal_of(message, "Plain").multiplexor.empty());
+}
 
-  // SG_MUL_VAL_ alone marks its message as extended; other messages are unaffected.
-  std::istringstream in(
+TEST(dbc, decodes_two_level_nested_multiplexing) {
+  const Database nested = Database::load(std::string(CANBUS_FIXTURE_DIR) + "/extended_mux.dbc");
+  const Message& message = *nested.find(1280, false);
+  const auto decode = [&](const std::string& data) {
+    return decode_message(message, parse_line("(1.0) vcan0 500#" + data)->frame);
+  };
+  const auto leaf = decode("00012A0700000000");
+  CHECK_EQ(leaf.size(), std::size_t{4});
+  if (leaf.size() == 4) {
+    CHECK_EQ(format_signal(leaf[0]), std::string("Root=0"));
+    CHECK_EQ(format_signal(leaf[1]), std::string("Branch=1"));
+    CHECK_EQ(format_signal(leaf[2]), std::string("Leaf=42"));
+    CHECK_EQ(format_signal(leaf[3]), std::string("Plain=7"));
+  }
+  const auto branch_only = decode("0000550900000000");
+  CHECK_EQ(branch_only.size(), std::size_t{3});
+  if (branch_only.size() == 3) {
+    CHECK_EQ(format_signal(branch_only[0]), std::string("Root=0"));
+    CHECK_EQ(format_signal(branch_only[1]), std::string("Branch=0"));
+    CHECK_EQ(format_signal(branch_only[2]), std::string("Plain=9"));
+  }
+  const auto other_root = decode("01012A0800000000");
+  CHECK_EQ(other_root.size(), std::size_t{2});
+  if (other_root.size() == 2) {
+    CHECK_EQ(format_signal(other_root[0]), std::string("Root=1"));
+    CHECK_EQ(format_signal(other_root[1]), std::string("Plain=8"));
+  }
+}
+
+TEST(dbc, nested_parent_missing_from_short_frame_selects_nothing_below) {
+  const Database nested = Database::load(std::string(CANBUS_FIXTURE_DIR) + "/extended_mux.dbc");
+  const Message& message = *nested.find(1280, false);
+  // One byte holds Root only: Branch and Leaf cannot be selected.
+  CHECK_EQ(decode_message(message, parse_line("(1.0) vcan0 500#00")->frame).size(), std::size_t{1});
+  // Two bytes hold Root and Branch=1, but Leaf does not fit.
+  const auto two = decode_message(message, parse_line("(1.0) vcan0 500#0001")->frame);
+  CHECK_EQ(two.size(), std::size_t{2});
+  if (two.size() == 2) {
+    CHECK_EQ(format_signal(two[0]), std::string("Root=0"));
+    CHECK_EQ(format_signal(two[1]), std::string("Branch=1"));
+  }
+}
+
+TEST(dbc, decodes_three_level_nesting_and_multiple_ranges) {
+  std::istringstream deep(
+      "BO_ 1 Deep: 8 N\n"
+      " SG_ Root M : 0|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Mid m0M : 8|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Inner m1M : 16|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Leaf m2 : 24|8@1+ (1,0) [0|255] \"\" N\n"
+      "SG_MUL_VAL_ 1 Mid Root 0-0;\n"
+      "SG_MUL_VAL_ 1 Inner Mid 1-1;\n"
+      "SG_MUL_VAL_ 1 Leaf Inner 2-2;\n");
+  const Database db = Database::parse(deep);
+  const Message& message = *db.find(1, false);
+  CHECK_EQ(signal_of(message, "Leaf").multiplexor, std::string("Inner"));
+  const auto on = decode_message(message, parse_line("(1.0) vcan0 001#0001022A00000000")->frame);
+  CHECK_EQ(on.size(), std::size_t{4});
+  if (on.size() == 4) {
+    CHECK_EQ(format_signal(on[0]), std::string("Root=0"));
+    CHECK_EQ(format_signal(on[1]), std::string("Mid=1"));
+    CHECK_EQ(format_signal(on[2]), std::string("Inner=2"));
+    CHECK_EQ(format_signal(on[3]), std::string("Leaf=42"));
+  }
+  const auto off = decode_message(message, parse_line("(1.0) vcan0 001#0001032A00000000")->frame);
+  CHECK_EQ(off.size(), std::size_t{3});
+  if (off.size() == 3) {
+    CHECK_EQ(format_signal(off[2]), std::string("Inner=3"));
+  }
+
+  std::istringstream ranges(
       "BO_ 1 A: 8 N\n"
       " SG_ X M : 0|8@1+ (1,0) [0|255] \"\" N\n"
       " SG_ Y m0 : 8|8@1+ (1,0) [0|255] \"\" N\n"
@@ -164,10 +244,97 @@ TEST(dbc, skips_extended_multiplexing_but_keeps_other_signals) {
       " SG_ Y m0 : 8|8@1+ (1,0) [0|255] \"\" N\n"
       "SG_MUL_VAL_ 1 Y X 0-3, 5-5;\n"
       "SG_MUL_VAL_ 99 Y X 0-3;\n");
-  const Database ranges = Database::parse(in);
-  CHECK_EQ(ranges.skipped_multiplexed(), std::size_t{1});
-  CHECK_EQ(ranges.find(1, false)->signals.size(), std::size_t{1});
-  CHECK_EQ(ranges.find(2, false)->signals.size(), std::size_t{2});
+  const Database ranged = Database::parse(ranges);
+  const Signal& y = signal_of(*ranged.find(1, false), "Y");
+  CHECK_EQ(y.multiplex_ranges.size(), std::size_t{2});
+  CHECK_EQ(y.multiplex_ranges[0].lo, std::int64_t{0});
+  CHECK_EQ(y.multiplex_ranges[0].hi, std::int64_t{3});
+  CHECK_EQ(y.multiplex_ranges[1].lo, std::int64_t{5});
+  CHECK_EQ(y.multiplex_ranges[1].hi, std::int64_t{5});
+  CHECK_EQ(signal_of(*ranged.find(2, false), "Y").multiplex_ranges.front().hi, std::int64_t{0});
+  const auto present = decode_message(*ranged.find(1, false), parse_line("(1.0) vcan0 001#052A")->frame);
+  CHECK_EQ(present.size(), std::size_t{2});
+  if (present.size() == 2) {
+    CHECK_EQ(format_signal(present[1]), std::string("Y=42"));
+  }
+  CHECK_EQ(decode_message(*ranged.find(1, false), parse_line("(1.0) vcan0 001#042A")->frame).size(),
+           std::size_t{1});
+}
+
+TEST(dbc, multiplexed_signal_without_mul_val_attaches_to_the_root) {
+  std::istringstream in(
+      "BO_ 1 A: 8 N\n"
+      " SG_ Root M : 0|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Branch m0M : 8|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Leaf m1 : 16|8@1+ (1,0) [0|255] \"\" N\n");
+  const Database db = Database::parse(in);
+  const Message& message = *db.find(1, false);
+  CHECK_EQ(signal_of(message, "Leaf").multiplexor, std::string("Root"));
+  CHECK_EQ(signal_of(message, "Leaf").multiplex_ranges.front().lo, std::int64_t{1});
+  const auto decoded = decode_message(message, parse_line("(1.0) vcan0 001#01002A0000000000")->frame);
+  CHECK_EQ(decoded.size(), std::size_t{2});
+  if (decoded.size() == 2) {
+    CHECK_EQ(format_signal(decoded[0]), std::string("Root=1"));
+    CHECK_EQ(format_signal(decoded[1]), std::string("Leaf=42"));
+  }
+}
+
+TEST(dbc, parses_multiline_sg_mul_val) {
+  std::istringstream in(
+      "BO_ 1280 Nested: 8 ECU\n"
+      " SG_ Root M : 0|8@1+ (1,0) [0|255] \"\" Gateway\n"
+      " SG_ Branch m0M : 8|8@1+ (1,0) [0|255] \"\" Gateway\n"
+      " SG_ Leaf m1 : 16|8@1+ (1,0) [0|255] \"\" Gateway\n"
+      "SG_MUL_VAL_ 1280 Branch Root\n"
+      " 0-0;\n"
+      "SG_MUL_VAL_ 1280 Leaf Branch 1-1;\n");
+  const Database db = Database::parse(in);
+  CHECK_EQ(signal_of(*db.find(1280, false), "Leaf").multiplexor, std::string("Branch"));
+}
+
+TEST(dbc, rejects_invalid_extended_multiplexing) {
+  const auto error_of = [](const std::string& text) {
+    std::istringstream in(text);
+    try {
+      (void)Database::parse(in);
+    } catch (const std::runtime_error& e) {
+      return std::string(e.what());
+    }
+    return std::string();
+  };
+  const std::string head =
+      "BO_ 1 A: 8 N\n"
+      " SG_ Root M : 0|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Branch m0M : 8|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Leaf m1 : 16|8@1+ (1,0) [0|255] \"\" N\n"
+      " SG_ Plain : 24|8@1+ (1,0) [0|255] \"\" N\n";
+  CHECK_EQ(error_of(head + "SG_MUL_VAL_ 1 Missing Root 0-0;\n"),
+           std::string("DBC line 6: SG_MUL_VAL_ signal 'Missing' is not defined in message 'A'"));
+  CHECK_EQ(error_of(head + "SG_MUL_VAL_ 1 Leaf Missing 0-0;\n"),
+           std::string("DBC line 6: SG_MUL_VAL_ multiplexor 'Missing' is not defined in message 'A'"));
+  CHECK_EQ(error_of(head + "SG_MUL_VAL_ 1 Leaf Plain 0-0;\n"),
+           std::string("DBC line 6: 'Plain' is not a multiplexor in message 'A'"));
+  CHECK_EQ(error_of(head + "SG_MUL_VAL_ 1 Branch Branch 0-0;\n"),
+           std::string("DBC line 6: multiplexor cycle involving signal 'Branch' in message 'A'"));
+  CHECK_EQ(error_of(
+               "BO_ 1 A: 8 N\n"
+               " SG_ Root M : 0|8@1+ (1,0) [0|255] \"\" N\n"
+               " SG_ Branch m0M : 8|8@1+ (1,0) [0|255] \"\" N\n"
+               " SG_ Inner m1M : 16|8@1+ (1,0) [0|255] \"\" N\n"
+               "SG_MUL_VAL_ 1 Branch Inner 0-0;\n"
+               "SG_MUL_VAL_ 1 Inner Branch 1-1;\n"),
+           std::string("DBC line 5: multiplexor cycle involving signal 'Branch' in message 'A'"));
+  CHECK_EQ(error_of(head + "SG_MUL_VAL_ 1 Leaf Branch 5-1;\n"),
+           std::string("DBC line 6: multiplexor range 5-1 is empty"));
+  CHECK_EQ(error_of(head + "SG_MUL_VAL_ 1 Leaf Branch ;\n"),
+           std::string("DBC line 6: malformed SG_MUL_VAL_ definition"));
+  CHECK_EQ(error_of(head + "SG_MUL_VAL_ 1 Leaf Branch 0-256;\n"),
+           std::string("DBC line 6: multiplexor 'Branch' cannot hold value 256 of signal 'Leaf'"));
+  CHECK_EQ(error_of(head + "SG_MUL_VAL_ 1 Leaf Branch 1-1;\nSG_MUL_VAL_ 1 Leaf Branch 2-2;\n"),
+           std::string("DBC line 7: duplicate SG_MUL_VAL_ for signal 'Leaf'"));
+  CHECK_EQ(error_of(head + "SG_MUL_VAL_ 1 Plain Root 0-0;\n"),
+           std::string("DBC line 6: SG_MUL_VAL_ signal 'Plain' is not multiplexed"));
+  CHECK_EQ(error_of(head + "SG_MUL_VAL_ 99 Missing Nobody 0-0;\n"), std::string());
 }
 
 TEST(dbc, decodes_little_endian_with_scale_and_offset) {
